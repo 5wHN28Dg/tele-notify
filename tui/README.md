@@ -59,6 +59,8 @@ telenotify-tui --dry-run   # the dry run
 
 It finds the config the way the bot does: `--config FILE` if given, else `$TELENOTIFY_CONFIG`, else `~/.config/tele-notify/config.json`, else `./config.json`. For working on the screen itself: `cd tui && python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'`, then `.venv/bin/telenotify-tui`.
 
+To remove it, see [Uninstall](../README.md#uninstall) in the main README; what the screen does and doesn't support for accessibility is in its [Accessibility](../README.md#accessibility) section.
+
 `"dry_run": true` in config.json also means the dry run, as it does for the bot. The state file is worked out once at start from `data_dir` (blank means `~/.local/share/tele-notify`; a relative path is relative to the config file's folder), so after changing `data_dir` or `dry_run` in Settings, reopen the screen.
 
 ### Arabic and other right-to-left text
