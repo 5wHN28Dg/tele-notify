@@ -384,8 +384,8 @@ async def test_a_newer_search_wins_over_a_slower_older_one(paths, monkeypatch):
             release.set()                              # never leave the slow thread waiting at teardown
 
 
-def gated_location(monkeypatch) -> tuple[list[str], threading.Event]:
-    """Make the search for "location" wait for the returned event, so it is surely
+def gated_location(monkeypatch, slow: str = "location") -> tuple[list[str], threading.Event]:
+    """Make the search for `slow` wait for the returned event, so it is surely
     still running while the test acts; record every query searched."""
     search = search_data.search
     queries: list[str] = []
@@ -393,12 +393,18 @@ def gated_location(monkeypatch) -> tuple[list[str], threading.Event]:
 
     def slow_for_location(store, query, *a, **k):
         queries.append(query)
-        if query == "location":
+        if query == slow:
             release.wait(10)
         return search(store, query, *a, **k)
 
     monkeypatch.setattr(search_data, "search", slow_for_location)
     return queries, release
+
+
+def no_typing_search(monkeypatch) -> None:
+    """Only Enter (or ctrl+r) searches: see test_a_newer_search_wins_over_a_slower_older_one."""
+    from telenotify_tui.screens import search as search_mod
+    monkeypatch.setattr(search_mod, "DEBOUNCE_SECONDS", 3600)
 
 
 async def test_typing_after_a_replaced_enter_keeps_the_focus_in_the_box(paths, monkeypatch):
@@ -432,11 +438,10 @@ async def test_typing_after_a_replaced_enter_keeps_the_focus_in_the_box(paths, m
 
 async def test_an_enter_during_a_slow_search_still_moves_to_the_results(paths, monkeypatch):
     """With an empty table, Enter on a slow query, then Enter on another while it
-    runs: the newer Enter's results arrive and the focus moves to them."""
+    runs: the newer Enter's results arrive and the focus moves to them. The
+    letters typed just before each Enter must not cancel that Enter's own move."""
     queries, release = gated_location(monkeypatch)
-    # Only Enter searches here (see test_a_newer_search_wins_over_a_slower_older_one).
-    from telenotify_tui.screens import search as search_mod
-    monkeypatch.setattr(search_mod, "DEBOUNCE_SECONDS", 3600)
+    no_typing_search(monkeypatch)
     app = TeleNotifyApp(paths, refresh_seconds=0)
     async with app.run_test(size=(120, 40)) as pilot:
         try:
@@ -448,18 +453,74 @@ async def test_an_enter_during_a_slow_search_still_moves_to_the_results(paths, m
             await until(pilot, lambda: "zzz" in queries and pane._pending is None
                         and "0 results" in text_of(app, "#count"), "the empty results show")
             assert app.focused is box
-            box.value = "location"
-            await pilot.press("enter")                 # slow; the table is empty, so the focus stays
+            box.value = ""
+            await pilot.press(*"location", "enter")    # slow; the table is empty, so the focus stays
             await until(pilot, lambda: "location" in queries, "the slow search started")
             assert app.focused is box
-            box.value = "Iraq"
-            await pilot.press("enter")                 # while the slow one runs
+            box.value = ""
+            await pilot.press(*"Iraq", "enter")        # while the slow one runs
             await until(pilot, lambda: pane._pending is None and "2 results" in text_of(app, "#count"),
                         "the newer results show")
             assert app.focused is table and row_ids(app) == [5, 6]
             release.set()
             await settle(app, pilot)
             assert app.focused is table and row_ids(app) == [5, 6]
+        finally:
+            release.set()
+
+
+async def test_typing_after_enter_before_its_results_keeps_the_focus_in_the_box(paths, monkeypatch):
+    """Enter on a slow query, back to the box and type; the Enter's results arrive
+    before any typing search: they must not take the focus either (#149)."""
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            table = app.query_one("#results", DataTable)
+            box.focus()
+            await pilot.press(*"location", "enter")    # slow; rows are shown, so Enter moves at once
+            await until(pilot, lambda: "location" in queries and app.focused is table,
+                        "the slow search started and Enter moved to the results")
+            box.value = ""
+            box.focus()
+            await until(pilot, lambda: app.focused is box, "the box has the focus again")
+            await pilot.press(*"Ir")
+            await until(pilot, lambda: box.value == "Ir", "the letters reached the box")
+            release.set()                              # the Enter's search finishes, still the newest
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            await pilot.press("a")
+            await until(pilot, lambda: box.value == "Ira" or app.focused is not box, "the next letter landed")
+            assert app.focused is box and box.value == "Ira"
+        finally:
+            release.set()
+
+
+async def test_ctrl_r_after_enter_keeps_the_move_to_the_results(paths, monkeypatch):
+    """Enter on a slow query with rows shown, then ctrl+r before its results: the
+    same search again keeps Enter's move, so 0 results put the focus back in the box."""
+    queries, release = gated_location(monkeypatch, "zzz")
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            table = app.query_one("#results", DataTable)
+            box.focus()
+            await pilot.press(*"zzz", "enter")         # slow; rows are shown, so Enter moves at once
+            await until(pilot, lambda: "zzz" in queries and app.focused is table,
+                        "the slow search started and Enter moved to the results")
+            await pilot.press("ctrl+r")                # the same search again, with the chat list
+            await until(pilot, lambda: pane._pending is not None and pane._pending[1],
+                        "ctrl+r started the same search again")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "0 results" in text_of(app, "#count"),
+                        "the empty results show")
+            assert app.focused is box
         finally:
             release.set()
 

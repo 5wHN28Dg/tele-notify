@@ -265,23 +265,26 @@ class SearchPane(Vertical):
         seconds, and the screen must keep answering meanwhile (issue #56). A
         newer search replaces one still running; its results are dropped, but
         the chat list it still had to load carries over to the newer one.
-        Enter's move to the results does not: only a newer Enter moves there,
-        so a search started by typing or a filter never takes the focus from
-        where you are now (issue #149)."""
+        Enter's move to the results carries over only to a search of the same
+        filters and query (ctrl+r, showing the tab again): a search with a
+        changed query or filter never takes the focus from where you are now
+        (issue #149)."""
         if self._debounce is not None:
             self._debounce.stop()
             self._debounce = None
+        filters = self._filters()
         if self._pending is not None:
             chats = chats or self._pending[1]
+            if self._pending[0] == filters:
+                focus_results = focus_results or self._pending[2]
         self._generation += 1
-        filters = self._filters()
         self._pending = (filters, chats, focus_results)
         self.query_one("#count", Static).update("searching…")   # #count's own muted colour (contrast)
-        self._search_worker(self._generation, *filters, chats, focus_results)
+        self._search_worker(self._generation, *filters, chats)
 
     @work(thread=True, exclusive=True, group="search-state")
     def _search_worker(self, generation: int, query: str, verdict: str | None, chat_id: int | None,
-                       chats: bool, focus_results: bool) -> None:
+                       chats: bool) -> None:
         worker = get_current_worker()
         # While the bot holds a lock, wait for it in short steps, so a replaced
         # search or quitting the screen doesn't sit out a 10 s busy timeout.
@@ -303,7 +306,7 @@ class SearchPane(Vertical):
         if worker.is_cancelled:
             return
         try:
-            self.app.call_from_thread(self._apply, generation, found, rows, problem, focus_results, note)
+            self.app.call_from_thread(self._apply, generation, found, rows, problem, note)
         except RuntimeError:   # the app closed while we read
             pass
 
@@ -334,9 +337,11 @@ class SearchPane(Vertical):
         return bot.service(self.app.paths.dry_run)
 
     def _apply(self, generation: int, chats: list[tuple[int, str]] | None, rows: list[Judged], problem: str,
-               focus_results: bool, note: str = "") -> None:
+               note: str = "") -> None:
         if generation != self._generation or not self.is_mounted:
             return   # a newer search is on its way
+        # the move as it is now: typing in the box since Enter cancelled it (#149)
+        focus_results = self._pending is not None and self._pending[2]
         self._pending = None
         if chats is not None:
             self._apply_chats(chats)
@@ -397,6 +402,10 @@ class SearchPane(Vertical):
 
     @on(Input.Changed, "#q")
     def _typed(self) -> None:
+        if self._pending is not None and self._pending[2]:
+            # typing again after Enter: you are back in the box, so the results
+            # of that Enter (still reading) must not take the focus (#149)
+            self._pending = (*self._pending[:2], False)
         if self._debounce is not None:
             self._debounce.stop()
         self._debounce = self.set_timer(DEBOUNCE_SECONDS, self.run_search)
@@ -406,7 +415,7 @@ class SearchPane(Vertical):
         # Enter moves to the results: at once when there are rows, so keys typed
         # while the search runs (Down, j) reach the table and act on the new
         # results; with an empty table only when results arrive, so letters typed
-        # meanwhile still go into the box.
+        # meanwhile still go into the box (typing there cancels the move, #149).
         table = self.query_one("#results", DataTable)
         if table.row_count:
             table.focus()
