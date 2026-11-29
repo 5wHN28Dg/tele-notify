@@ -203,7 +203,9 @@ proc cmdAlert*(cfg: Config, text: string, fetcher: Fetcher = nil) {.async.} =
   let err = await send(alertText(text, cfg.dryRun))
   if err != "": log "could not send the alert through your bot: " & err
 
-proc cmdRun*(cfg: Config, dryRunFlag: bool) {.async.} =
+proc cmdRun*(cfg: Config, dryRunFlag: bool, configPath = "") {.async.} =
+  ## `configPath`: config.json, read again for `undo_seconds` at each decision
+  ## made with your bot's buttons, as the screen does (#160).
   let dry = dryRunFlag or cfg.dryRun
   let st = openState(statePath(cfg, dry))
   var l: Listener
@@ -312,6 +314,7 @@ proc cmdRun*(cfg: Config, dryRunFlag: bool) {.async.} =
     let (short, poll) = controlFetchers()
     control = newController(cfg.notifyBotToken, st, cfg, dry, short, poll,
                             (proc (line: string) {.closure, gcsafe.} = l.log line), stopRequested)
+    control.configPath = configPath
     l.reviewButtons = control.buttonsFor()
     asyncCheck control.run()
     l.log "bot buttons and commands: on, for your own account only (\"bot_control\": false turns them off)"

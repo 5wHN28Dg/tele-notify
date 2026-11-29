@@ -11,6 +11,8 @@ type FakeApi = ref object
   calls: seq[(string, Table[string, string])]   # method, parameters
   updates: seq[JsonNode]                         # every update, by update_id
   polls: seq[Fetched]                            # answers to give getUpdates first
+  menuFails: bool                                # setMyCommands answers 400
+  onEdit: proc () {.closure, gcsafe.}            # called at each editMessageText
 
 proc params(url: string): Table[string, string] =
   for (k, v) in decodeQuery(parseUri(url).query): result[k] = v
@@ -22,16 +24,25 @@ proc fetcher(f: FakeApi): Fetcher =
       let p = params(url)
       f.calls.add (meth, p)
       if meth == "getUpdates":
+        await sleepAsync(2)        # a real wait, so a running loop lets others in
         if f.polls.len > 0:
           let r = f.polls[0]
           f.polls.delete 0
           return r
-        # like Telegram: the updates from `offset` on (all of them without one)
+        # like Telegram: an offset confirms (deletes) every update below it;
+        # the unconfirmed ones from `offset` on are given (all of them without one)
+        # (updates that come later keep whatever number Telegram gives them)
         let off = parseBiggestInt(p.getOrDefault("offset", "0"))
-        var list = newJArray()
+        var left: seq[JsonNode]
         for u in f.updates:
-          if u["update_id"].getBiggestInt >= off: list.add u
+          if u["update_id"].getBiggestInt >= off: left.add u
+        f.updates = left
+        var list = newJArray()
+        for u in left: list.add u
         return Fetched(ok: true, status: 200, body: $(%*{"ok": true, "result": list}))
+      if meth == "setMyCommands" and f.menuFails:
+        return Fetched(ok: false, status: 400, error: "HTTP 400", body: """{"ok":false,"description":"Bad Request"}""")
+      if meth == "editMessageText" and f.onEdit != nil: f.onEdit()
       return Fetched(ok: true, status: 200, body: """{"ok":true,"result":true}""")
 
 proc named(f: FakeApi, meth: string): seq[Table[string, string]] =
@@ -110,6 +121,8 @@ proc lastReply(r: Rig): string =
 
 proc at(r: Rig): int64 = r.c.now()
 
+let okey = offsetKeyFor("123:SECRET")
+
 proc status(r: Rig, id: int64): string = r.st.reviewById(id).review.status
 
 proc labelLines(r: Rig): seq[string] =
@@ -156,7 +169,7 @@ suite "bot control: review buttons (#160)":
     check e["chat_id"] == $owner and e["message_id"] == "100"
     check "🔎 For review: ⁨مهندس كهرباء⁩" in e["text"]
     check "Approved: it goes to your channel in 30 s." in e["text"]
-    check "Undo below takes it back for 30 s." in e["text"]
+    check "Undo below takes it back until the bot starts sending it." in e["text"]
     check ("us:" & $id & ":" & r.c.buttonToken(id)) in e["reply_markup"]
     check "Send" notin e["reply_markup"]
     let ls = r.labelLines
@@ -205,21 +218,51 @@ suite "bot control: review buttons (#160)":
     r.press("s", id)                        # and it can be decided again
     check r.status(id) == "to_send"
 
-  test "Undo outside the window is refused, the decision and its label stay":
+  test "Undo works as long as the screen's does: an approval until the bot claims it, a discard any time":
     let r = rig()
     let id = r.review(1)
     let d = r.review(2)
     r.press("s", id)
     r.press("d", d)
-    r.clock[] += 30
+    r.clock[] += 31                         # past send_after, but no bot has claimed it
+    waitFor r.c.tick()
+    check "it goes to your channel now" in r.lastEdit["text"]
+    check ("us:" & $id & ":") in r.lastEdit["reply_markup"]       # Undo still there
     r.press("us", id)
-    check r.status(id) == "to_send" and r.lastAnswer == "The undo time is over"
-    check "the undo time is over, so it goes to your channel now" in r.lastEdit["text"]
-    check not r.lastEdit.hasKey("reply_markup")       # the Undo button goes
+    check r.status(id) == "pending" and r.lastAnswer == "Back in the review queue"
+    r.clock[] += 3 * 86400
     r.press("ud", d)
-    check r.status(d) == "discarded" and r.lastAnswer == "The undo time is over"
-    check "History (h)" in r.lastEdit["text"]
-    check r.labelLines.len == 2
+    check r.status(d) == "pending" and r.lastAnswer == "Back in the review queue"
+    check r.labelLines.len == 0
+
+  test "a match or a discard keeps its Undo button; the text says what it does":
+    let r = rig()
+    let d = r.review(1)
+    r.press("d", d)
+    check "Undo below puts it back in the review queue." in r.lastEdit["text"]
+    check "History" notin r.lastEdit["text"]
+    r.clock[] += 2 * 86400
+    waitFor r.c.tick()                      # followed for an hour only: no edit takes it away
+    check ("ud:" & $d & ":") in r.lastEdit["reply_markup"] and r.c.openUndos == 0
+
+  test "undo_seconds is read from config.json at each decision, as the screen does":
+    let r = rig()
+    let cfgFile = r.dir / "config.json"
+    r.c.configPath = cfgFile
+    writeFile(cfgFile, """{"undo_seconds": 5}""")
+    let a = r.review(1)
+    r.press("s", a)
+    var rv = r.st.reviewById(a).review
+    check rv.sendAfter == rv.decidedAt + 5
+    for bad in ["""{"undo_seconds": "x"}""", """{"undo_seconds": 601}""", """{}""", "not json"]:
+      writeFile(cfgFile, bad)
+      check r.c.undoSeconds() == 30
+    writeFile(cfgFile, """{"undo_seconds": 0}""")
+    check r.c.undoSeconds() == 0
+    removeFile(cfgFile)
+    check r.c.undoSeconds() == 30
+    r.c.configPath = ""
+    check r.c.undoSeconds() == 30           # the config the bot started with
 
   test "Undo once the bot is sending it is too late":
     let r = rig()
@@ -322,30 +365,67 @@ suite "bot control: review buttons (#160)":
     let r = rig(undoSeconds = 0)
     let id = r.review(1)
     r.press("s", id)
-    check r.status(id) == "to_send" and not r.lastEdit.hasKey("reply_markup")
-    check "undo_seconds is 0" in r.lastEdit["text"] and r.c.openUndos == 0
+    check r.status(id) == "to_send" and ("us:" & $id & ":") in r.lastEdit["reply_markup"]
+    check "undo_seconds is 0" in r.lastEdit["text"]
 
-  test "when the window closes, the Undo button goes":
+  test "a followed message is edited when its window closes and when the bot claims the post":
     let r = rig()
     let a = r.review(1)
     let b = r.review(2)
     r.press("s", a)
-    r.clock[] += 10
     r.press("m", b)
-    # the state keeps the real time: b was decided 10 s after a
-    let db = open(r.dir / "state.sqlite3", "", "", "")
-    db.exec(sql"UPDATE reviews SET decided_at = ? WHERE id = ?", r.at, b)
-    db.exec(sql"UPDATE reviews SET decided_at = ?, send_after = ? WHERE id = ?", r.at - 10, r.at + 20, a)
-    db.close()
     let edits = r.f.named("editMessageText").len
-    r.clock[] += 20                                     # a's window is over, b's isn't
+    r.clock[] += 31
     waitFor r.c.tick()
-    check r.f.named("editMessageText").len == edits + 1 and r.c.openUndos == 1
-    check not r.lastEdit.hasKey("reply_markup")
-    check "the undo time is over" in r.lastEdit["text"]
-    r.clock[] += 10
+    check r.f.named("editMessageText").len == edits + 1      # a's "goes now", once
+    check "it goes to your channel now" in r.lastEdit["text"]
     waitFor r.c.tick()
-    check r.c.openUndos == 0 and "History (h)" in r.lastEdit["text"]
+    check r.f.named("editMessageText").len == edits + 1
+    check r.st.claimReview(a, r.at)
+    waitFor r.c.tick()
+    check r.f.named("editMessageText").len == edits + 2
+    check "being sent to your channel now" in r.lastEdit["text"] and not r.lastEdit.hasKey("reply_markup")
+    check r.c.openUndos == 1                                  # b, still followed
+    check r.st.getMeta(openKeyPrefix & $a) == "" and r.st.getMeta(openKeyPrefix & $b) != ""
+
+  test "each followed row is read again just before its edit":
+    let r = rig()
+    let a = r.review(1)
+    let b = r.review(2)
+    r.press("s", a)
+    r.press("s", b)
+    check r.st.claimReview(a, r.at + 31)                      # the bot sends a ...
+    check r.st.undoReview(b, "to_send")                       # ... and the screen undoes b
+    var once = false
+    r.f.onEdit = proc () {.closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        if not once:
+          once = true
+          discard r.st.decideReview(b, "discarded")          # b is decided again meanwhile
+    waitFor r.c.tick()
+    let e = r.f.named("editMessageText")
+    check ("ud:" & $b & ":") in e[^1]["reply_markup"]         # what b is now, not the stale "pending"
+
+  test "after a restart, the followed messages are brought up to date":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)                      # sent while the bot was stopped
+    check r.st.decideReview(a, "sent", fromStatus = "sending")
+    let again = newController("123:SECRET", r.st, r.cfg, false, r.f.fetcher, r.f.fetcher,
+                              proc (line: string) {.closure, gcsafe.} = discard)
+    let edits = r.f.named("editMessageText").len
+    asyncCheck again.run()
+    let t0 = epochTime()
+    while r.f.named("editMessageText").len == edits and epochTime() - t0 < 5: poll(20)
+    again.stop[] = true
+    waitFor again.finish()
+    for _ in 0 .. 50:
+      try: poll(20)
+      except ValueError: break       # nothing left to wait for
+    check r.f.named("editMessageText").len > edits
+    check "Sent to your channel." in r.lastEdit["text"] and not r.lastEdit.hasKey("reply_markup")
+    check r.lastEdit["message_id"] == "100"
 
   test "the bot still starting: the approval says when it goes":
     let r = rig()
@@ -443,15 +523,17 @@ suite "bot control: polling (#160)":
                                                      "chat": {"id": owner}, "text": "/stats"}}
     check waitFor(r.c.pollOnce()) == 0
     check r.f.named("sendMessage").len == 2
-    check r.st.getMeta(offsetKey) == "502"
-    check not r.f.named("getUpdates")[0].hasKey("offset")
+    check r.st.getMeta(okey) == "502"
     let p = r.f.named("getUpdates")[0]
-    check p["timeout"] == "25" and "callback_query" in p["allowed_updates"]
+    check not p.hasKey("offset") and p["timeout"] == "0" and "callback_query" in p["allowed_updates"]
     # a restart: a new controller on the same state file
     let again = newController("123:SECRET", r.st, r.cfg, false, r.f.fetcher, r.f.fetcher,
                               proc (line: string) {.closure, gcsafe.} = discard)
+    check waitFor(again.pollOnce()) == 0          # sees 500 and 501 again, unconfirmed: skipped
+    check r.f.named("sendMessage").len == 2
     check waitFor(again.pollOnce()) == 0
-    check r.f.named("getUpdates")[^1]["offset"] == "502"
+    let q = r.f.named("getUpdates")[^1]
+    check q["offset"] == "502" and q["timeout"] == "25"
     check r.f.named("sendMessage").len == 2
 
   test "the offset is saved before each update is handled":
@@ -460,7 +542,7 @@ suite "bot control: polling (#160)":
                                                    "chat": {"id": owner}, "text": "/help"}}
     r.f.updates.add %*{"update_id": 8, "edited_message": {"message_id": 1}}   # not ours: skipped
     discard waitFor r.c.pollOnce()
-    check r.st.getMeta(offsetKey) == "9"
+    check r.st.getMeta(okey) == "9"
 
   test "a failed poll backs off 1 s, 2 s, 4 s ... up to 60 s, said once, and starts over once it works":
     let r = rig()
@@ -504,7 +586,7 @@ suite "bot control: polling (#160)":
                                                    "chat": {"id": owner}, "text": "/help"}}
     r.c.stop[] = true
     check waitFor(r.c.pollOnce()) == 0
-    check r.st.getMeta(offsetKey) == "" and r.f.named("sendMessage").len == 0
+    check r.st.getMeta(okey) == "" and r.f.named("sendMessage").len == 0
 
   test "old button tokens are cleared, current ones kept":
     let r = rig()
@@ -512,7 +594,8 @@ suite "bot control: polling (#160)":
     let b = r.review(2)
     let c = r.review(3)
     for id in [a, b, c]: discard r.c.buttonToken(id)
-    check r.st.decideReview(b, "discarded")
+    check r.st.decideReview(b, "to_send", undoSeconds = 0)
+    check r.st.claimReview(b) and r.st.decideReview(b, "sent", fromStatus = "sending")
     check r.st.decideReview(c, "discarded")
     r.st.setMeta(buttonKeyPrefix & "777", "abcdefabcdef")    # its review is gone
     r.clock[] += 8 * 86400
@@ -521,9 +604,77 @@ suite "bot control: polling (#160)":
     db.close()
     r.c.pruneTokens()
     check r.st.getMeta(buttonKeyPrefix & $a) != ""     # pending
-    check r.st.getMeta(buttonKeyPrefix & $b) == ""     # decided 8 days ago
-    check r.st.getMeta(buttonKeyPrefix & $c) != ""     # decided yesterday
+    check r.st.getMeta(buttonKeyPrefix & $b) == ""     # sent 8 days ago
+    check r.st.getMeta(buttonKeyPrefix & $c) != ""     # a discard can still be undone
     check r.st.getMeta(buttonKeyPrefix & "777") == ""
+
+suite "review rv166: the saved offset and the menu":
+  test "a new notify_bot_token (another bot) doesn't inherit the old bot's offset":
+    let r = rig()
+    r.st.setMeta(okey, "900000001")          # left by the previous bot
+    # the new bot's own update numbers, lower than the old bot's
+    r.f.updates.add %*{"update_id": 12345, "message": {"message_id": 1, "from": {"id": owner},
+                                                       "chat": {"id": owner}, "text": "/help"}}
+    let other = newController("456:OTHERBOT", r.st, r.cfg, false, r.f.fetcher, r.f.fetcher,
+                              proc (line: string) {.closure, gcsafe.} = discard)
+    discard waitFor other.pollOnce()
+    check r.f.named("sendMessage").len == 1
+    check r.st.getMeta(offsetKeyFor("456:OTHERBOT")) == "12346" and r.st.getMeta(okey) == "900000001"
+
+  test "the same bot, numbering again lower after a quiet week: the saved number is dropped, said once":
+    let r = rig()
+    r.st.setMeta(okey, "900000001")
+    r.f.updates.add %*{"update_id": 12345, "message": {"message_id": 1, "from": {"id": owner},
+                                                       "chat": {"id": owner}, "text": "/help"}}
+    r.f.updates.add %*{"update_id": 12346, "message": {"message_id": 2, "from": {"id": owner},
+                                                       "chat": {"id": owner}, "text": "/stats"}}
+    discard waitFor r.c.pollOnce()
+    check r.f.named("sendMessage").len == 2
+    check r.st.getMeta(okey) == "12347"
+    check r.lines[].len == 1 and "900000001 was ahead" in r.lines[0]
+    discard waitFor r.c.pollOnce()
+    check r.f.named("getUpdates")[^1]["offset"] == "12347" and r.lines[].len == 1
+
+  test "after a restart, only updates from the saved number on are handled":
+    let r = rig()
+    r.st.setMeta(okey, "502")
+    for id in [500, 501, 502]:
+      r.f.updates.add %*{"update_id": id, "message": {"message_id": id, "from": {"id": owner},
+                                                      "chat": {"id": owner}, "text": "/help"}}
+    discard waitFor r.c.pollOnce()
+    check r.f.named("sendMessage").len == 1 and r.st.getMeta(okey) == "503" and r.lines[].len == 0
+
+  test "an empty answer to a poll with the offset clears it: a later numbering can't fall below it":
+    let r = rig()
+    r.f.updates.add %*{"update_id": 40, "message": {"message_id": 1, "from": {"id": owner},
+                                                    "chat": {"id": owner}, "text": "/help"}}
+    discard waitFor r.c.pollOnce()
+    check r.st.getMeta(okey) == "41"
+    discard waitFor r.c.pollOnce()               # confirms 40, nothing new
+    check r.st.getMeta(okey) == ""
+    r.f.updates.add %*{"update_id": 7, "message": {"message_id": 2, "from": {"id": owner},
+                                                   "chat": {"id": owner}, "text": "/stats"}}
+    discard waitFor r.c.pollOnce()               # no offset: a low new number still comes
+    check not r.f.named("getUpdates")[^1].hasKey("offset")
+    check r.f.named("sendMessage").len == 2
+
+  test "an empty first poll with a saved number clears it":
+    let r = rig()
+    r.st.setMeta(okey, "900000001")
+    discard waitFor r.c.pollOnce()
+    check r.st.getMeta(okey) == ""
+
+  test "a menu that can't be set is said once per failing streak":
+    let r = rig()
+    r.f.menuFails = true
+    for i in 1 .. 3: discard waitFor r.c.pollOnce()
+    check r.f.named("setMyCommands").len == 3
+    check r.lines[].len == 1 and "could not set its command menu" in r.lines[0]
+    r.f.menuFails = false
+    discard waitFor r.c.pollOnce()
+    check r.f.named("setMyCommands").len == 4 and r.lines[].len == 1
+    discard waitFor r.c.pollOnce()
+    check r.f.named("setMyCommands").len == 4                 # set: not asked again
 
 suite "bot control: the switch and the sender (#160)":
   test "bot_control: on for the real bot by default, off for a dry run unless true":

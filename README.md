@@ -118,7 +118,7 @@ What's different from the Python bot:
 - If a watched channel or group bans you, you leave it, or it can't be read any more, it tells you in Saved Messages (once), since that chat's posts would otherwise just stop.
 
 **Your own notification bot.** Make a bot with @BotFather, press Start in its chat, and put its token in `config.json` as `notify_bot_token`: tele-notify then tells you there (a normal phone notification) when a post goes to review, when one is published, and for every alert. You can also manage it from that chat (#160):
-- Each post for review comes with **Send**, **Match, don't send** and **Discard** buttons. They record your decision exactly as `telenotify review` and the screen do. Send waits for the undo window (`undo_seconds`, 30 s), and an **Undo** button stays on the message until then.
+- Each post for review comes with **Send**, **Match, don't send** and **Discard** buttons. They record your decision exactly as `telenotify review` and the screen do. Send waits for the undo window (`undo_seconds`, 30 s). An **Undo** button stays on the message as long as the screen could undo it: until the bot starts sending the post, and for a match or a discard, any time.
 - `/status`: is it running and connected, dry run or real, its version, what's waiting for review, the last alert. `/stats`: today's and the last 7 days' numbers. `/help`: the list.
 - Only your own Telegram account can use them: the bot ignores everyone else without answering.
 - `"bot_control": false` turns the buttons and commands off (the notifications stay). They're on for the real bot by default and off for a dry run, since Telegram lets only one program read a bot's chat. `"bot_control": true` turns them on for a dry run that runs alone.

@@ -175,7 +175,7 @@ proc main() =
     try:
       case cmd
       of "login": waitFor cmdLogin(cfg)
-      of "run": waitFor cmdRun(cfg, dryRun)
+      of "run": waitFor cmdRun(cfg, dryRun, configPath)
       of "review":
         let code = cmdReview(cfg, dryRun, answers = answers)
         if code != 0: quit code

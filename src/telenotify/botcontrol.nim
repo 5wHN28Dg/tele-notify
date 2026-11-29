@@ -8,12 +8,18 @@
 ##   `telenotify review` and the terminal screen do: the same state call
 ##   (`decideReview`, with `undo_seconds`), the same corpus label
 ##   (labels.nim), and in a dry run nothing is ever sent. The message then
-##   says what you decided, with an Undo button while the undo window is
-##   open; Undo puts the post back in the queue as the screen's undo does
-##   (`undoReview`: only if nothing else changed it, and never once the bot
-##   has started sending it). When the window closes, the Undo button goes.
-##   A press on a post already decided (twice, or elsewhere) is answered
-##   "already decided", and the message shows what it is now.
+##   says what you decided, with an Undo button for as long as the screen
+##   could undo it (#76): an approval until the bot claims it to send it
+##   (`undo_seconds` after the decision at the earliest), a match or a
+##   discard at any time. Undo puts the post back in the queue as the
+##   screen's undo does (`undoReview`: only if nothing else changed it, and
+##   never once the bot has started sending it). `undo_seconds` is read from
+##   config.json at each decision, as the screen reads it. A decided
+##   message is followed for an hour (`review_undo:<id>` in meta, so across
+##   a restart too): when the bot claims the post, or the screen undoes it,
+##   the message is edited to match. A press on a post already decided
+##   (twice, or elsewhere) is answered "already decided", and the message
+##   shows what it is now.
 ## * **Commands.** /status (running and connected, dry run or real, the
 ##   version, what's waiting for review, the last alert), /stats (today and
 ##   the last 7 days, the counts `telenotify stats` gives) and /help. They're
@@ -25,8 +31,15 @@
 ##
 ## Updates come by long polling (`getUpdates`, 25 s at a time) in the
 ## background, so the bot never waits for them. The next update's number is
-## kept in the state's meta table (`bot_updates_offset`), saved before each
-## update is handled, so a restart doesn't handle it again. A failed poll is
+## kept in the state's meta table, per bot (`bot_updates_offset:<bot id>`,
+## the token's part before ":"), saved before each update is handled, and
+## cleared once a poll has confirmed everything (an empty answer). The
+## first poll of a run asks without it: updates below the saved number
+## that include the last one handled are skipped (handled before the stop);
+## if the last one handled isn't among them and none is at or above the
+## number, Telegram's numbering isn't ours any more (a new bot, or new
+## numbers after a quiet week), so the number is dropped, said once in the
+## log, and they're handled. A failed poll is
 ## tried again after 1 s, then 2, 4 ... up to 60 s (a 429's `retry_after`,
 ## at most 60 s), said once in the log until a poll works again. Telegram
 ## gives a bot's updates to one reader only (a second one gets 409
@@ -38,14 +51,16 @@
 ## characters made for that review and kept in the meta table
 ## (`review_button:<id>`), so a press can only act on the review its
 ## message is about: a made-up id or token is refused ("this button no
-## longer works"). Tokens of reviews decided more than 7 days ago are
-## cleared at start-up.
+## longer works"). Tokens of reviews sent more than 7 days ago (or gone)
+## are cleared at start-up.
 
 import std/[asyncdispatch, json, strutils, strformat, uri, times, sysrand, os]
 import config, fetch, state, notify, listener, labels, summary
 
 const
-  offsetKey* = "bot_updates_offset"   ## the next update to read, in the meta table
+  offsetKey* = "bot_updates_offset"   ## the next update to read, in the meta table (`offsetKeyFor`)
+  openKeyPrefix* = "review_undo:"     ## a review message whose decision is followed, in the meta table
+  followSeconds* = 3600               ## a decided review's message is followed this long
   buttonKeyPrefix* = "review_button:" ## a review's button token, in the meta table
   defaultPollSeconds* = 25            ## how long Telegram holds one getUpdates open
   pollFetchMs* = (defaultPollSeconds + 10) * 1000
@@ -64,6 +79,8 @@ type
   OpenUndo = object
     chat, message, review: int64
     decision: string
+    since: int64             # when it was decided
+    shownDue: bool           # an approval's "goes to your channel now" is shown
   Controller* = ref object
     token: string
     st: State
@@ -81,8 +98,17 @@ type
     failing: bool            # the last poll failed: said once until one works
     ignored*: int            ## updates from anyone but you
     commandsSet: bool
-    open: seq[OpenUndo]      # decisions whose Undo button is up
+    commandsFailing: bool    # setting the menu failed: said once until it works
+    offKey: string           # this bot's offset key
+    peeked: bool             # the first poll of this run (no offset) has been made
+    configPath*: string      ## config.json, read for `undo_seconds` at each decision ("": `cfg`)
+    open: seq[OpenUndo]      # decided review messages followed until they settle
     busy: bool               # handling an update
+
+proc offsetKeyFor*(token: string): string =
+  ## The offset's meta key for this bot: its id is the token's part before ":",
+  ## so another bot (a new `notify_bot_token`) starts without one.
+  offsetKey & ":" & token.split(':')[0]
 
 proc newController*(token: string, st: State, cfg: Config, dryRun: bool, fetch, pollFetch: Fetcher,
                     log: LogProc, stop: ref bool = nil): Controller =
@@ -90,7 +116,7 @@ proc newController*(token: string, st: State, cfg: Config, dryRun: bool, fetch, 
              log: log, version: (if builtVersion != "": builtVersion else: "unknown"),
              now: proc (): int64 {.closure, gcsafe.} = getTime().toUnix,
              stop: (if stop != nil: stop else: new bool), pollSeconds: defaultPollSeconds,
-             backoffMs: firstBackoffMs)
+             backoffMs: firstBackoffMs, offKey: offsetKeyFor(token))
 
 proc controlFetchers*(): tuple[short, poll: Fetcher] =
   ## The Bot API downloads: 5 s for a call, 35 s for a long poll.
@@ -117,6 +143,17 @@ proc callQuietly(c: Controller, meth: string, params: seq[(string, string)]) {.a
     if not r.ok and "not modified" notin reason(r):
       c.say &"   (bot: {meth} failed: {reason(r)})"
   except CatchableError as e: c.say &"   (bot: {meth} failed: {e.msg.splitLines()[0]})"
+
+proc undoSeconds*(c: Controller): int =
+  ## `undo_seconds` as the screen reads it at each decision (settings_data.py
+  ## `undo_seconds`): config.json read again, the default (30) when it's
+  ## missing, not a whole number from 0 to 600, or the file can't be read.
+  if c.configPath == "": return c.cfg.undoSeconds
+  try:
+    let v = parseFile(c.configPath){"undo_seconds"}
+    if v != nil and v.kind == JInt and v.getBiggestInt in 0'i64 .. maxUndoSeconds.int64: return v.getInt
+  except CatchableError: discard
+  undoWindowSeconds
 
 proc ownerId*(c: Controller): int64 =
   ## Your user id (`notify_chat_id`), 0 when it isn't known yet.
@@ -205,40 +242,38 @@ proc plain*(status: string): string =
   else: "gone from the review queue"
 
 proc windowEnd*(c: Controller, r: Review): int64 =
-  ## When this decision's undo window closes (Unix seconds).
-  if r.status == "to_send" and r.sendAfter > 0: r.sendAfter
-  else: r.decidedAt + c.cfg.undoSeconds
+  ## When an approval's undo window closes (Unix seconds): `send_after`.
+  if r.sendAfter > 0: r.sendAfter else: r.decidedAt
 
-proc decisionLine(c: Controller, r: Review, undoOpen: bool): string =
-  let secs = max(0'i64, c.windowEnd(r) - c.now())
-  let undo = if undoOpen: &"\nUndo below takes it back for {secs} s." else: ""
+const backInQueue = "\nUndo below puts it back in the review queue."
+
+proc decisionLine(c: Controller, r: Review): string =
   case r.status
   of "to_send":
-    if c.dryRun: "Approved (dry run: recorded, never sent)." & undo
-    elif undoOpen:
+    let secs = c.windowEnd(r) - c.now()
+    let undo = "\nUndo below takes it back until the bot starts sending it."
+    if c.dryRun: "Approved (dry run: recorded, never sent)." & backInQueue
+    elif secs > 0:
       (if c.st.botSending(c.now()): &"Approved: it goes to your channel in {secs} s." & undo
        else: "Approved: the bot is still starting, so it goes to your channel once it has caught up." & undo)
-    elif c.cfg.undoSeconds == 0: "Approved: undo_seconds is 0, so the bot sends it right away."
-    else: "Approved: the undo time is over, so it goes to your channel now."
+    elif r.sendAfter <= r.decidedAt: "Approved: undo_seconds is 0, so the bot sends it right away." & undo
+    else: "Approved: it goes to your channel now." & undo
   of "sending": "Approved: being sent to your channel now."
   of "sent": "Sent to your channel."
-  of "kept":
-    "Kept as a match, not sent." &
-      (if undoOpen: undo else: "\nTo take it back: the screen's Review tab, History (h).")
-  of "discarded":
-    "Discarded." & (if undoOpen: undo else: "\nTo take it back: the screen's Review tab, History (h).")
+  of "kept": "Kept as a match, not sent." & backInQueue
+  of "discarded": "Discarded." & backInQueue
   of "pending": "Waiting for review."
   else: "It is no longer in the review queue."
 
 proc render*(c: Controller, r: Review): tuple[text, markup: string] =
   ## The review message as it should look now: buttons while it waits, then
-  ## the decision (with Undo while the window is open).
+  ## the decision, with Undo as long as the screen could undo it: an approval
+  ## the bot hasn't started sending, a match or a discard (#76).
   if r.status == "pending":
     return (reviewNotice(r.role, r.chatTitle, r.link, buttonsHint), c.reviewKeyboard(r.id))
-  let undoOpen = r.status in ["to_send", "kept", "discarded"] and c.cfg.undoSeconds > 0 and
-                 c.now() < c.windowEnd(r)
-  (reviewNotice(r.role, r.chatTitle, r.link, hint = "") & "\n\n" & c.decisionLine(r, undoOpen),
-   if undoOpen: c.undoKeyboard(r.id, r.status) else: "")
+  let undoable = r.status in ["to_send", "kept", "discarded"]
+  (reviewNotice(r.role, r.chatTitle, r.link, hint = "") & "\n\n" & c.decisionLine(r),
+   if undoable: c.undoKeyboard(r.id, r.status) else: "")
 
 proc edit(c: Controller, chat, message: int64, look: tuple[text, markup: string]) {.async.} =
   var params = @{"chat_id": $chat, "message_id": $message, "text": clip(look.text, maxReply),
@@ -255,6 +290,27 @@ proc forget(c: Controller, review: int64) =
   for o in c.open:
     if o.review != review: keep.add o
   c.open = keep
+  try: c.st.deleteMeta(openKeyPrefix & $review)
+  except CatchableError: discard
+
+proc keepOpen(c: Controller, o: OpenUndo) =
+  ## Follow a decided review's message (kept in meta, so a restart follows it too).
+  c.open.add o
+  try: c.st.setMeta(openKeyPrefix & $o.review,
+                    &"{o.chat}:{o.message}:{o.decision}:{o.since}:{(if o.shownDue: 1 else: 0)}")
+  except CatchableError as e: c.say "   (bot: " & e.msg.splitLines()[0] & ")"
+
+proc loadOpen*(c: Controller) =
+  ## At start-up: the review messages the last run was following. Never raises.
+  try:
+    for key in c.st.metaKeys(openKeyPrefix):
+      let parts = c.st.getMeta(key).split(':')
+      try:
+        c.open.add OpenUndo(review: parseBiggestInt(key[openKeyPrefix.len .. ^1]),
+                            chat: parseBiggestInt(parts[0]), message: parseBiggestInt(parts[1]),
+                            decision: parts[2], since: parseBiggestInt(parts[3]), shownDue: parts[4] == "1")
+      except CatchableError: c.st.deleteMeta(key)
+  except CatchableError as e: c.say "   (bot: could not read the followed messages: " & e.msg.splitLines()[0] & ")"
 
 proc toast(decision: string, dryRun: bool): string =
   case decision
@@ -263,7 +319,7 @@ proc toast(decision: string, dryRun: bool): string =
   else: "Discarded"
 
 proc decide(c: Controller, queryId: string, chat, message: int64, p: Press, r: Review) {.async.} =
-  if not c.st.decideReview(p.id, p.decision, undoSeconds = c.cfg.undoSeconds):
+  if not c.st.decideReview(p.id, p.decision, undoSeconds = c.undoSeconds()):
     let (found, now) = c.st.reviewById(p.id)
     await c.answer(queryId, "Already decided: it is " & (if found: plain(now.status) else: plain("")))
     if found: await c.edit(chat, message, c.render(now))
@@ -276,9 +332,8 @@ proc decide(c: Controller, queryId: string, chat, message: int64, p: Press, r: R
   let (_, now) = c.st.reviewById(p.id)
   c.say &"🔘 {r.chatTitle} #{r.msgId}: {plain(now.status)} (from your bot's buttons)"
   let look = c.render(now)
-  if look.markup != "":
-    c.forget(p.id)
-    c.open.add OpenUndo(chat: chat, message: message, review: p.id, decision: p.decision)
+  c.forget(p.id)
+  c.keepOpen OpenUndo(chat: chat, message: message, review: p.id, decision: p.decision, since: now.decidedAt)
   await c.answer(queryId, toast(p.decision, c.dryRun) & note)
   await c.edit(chat, message, look)
 
@@ -287,11 +342,6 @@ proc undo(c: Controller, queryId: string, chat, message: int64, p: Press, r: Rev
     c.forget(p.id)
     let why = if r.status in ["sending", "sent"]: "Too late to undo: it is " else: "Can't undo: it is now "
     await c.answer(queryId, why & plain(r.status))
-    await c.edit(chat, message, c.render(r))
-    return
-  if c.now() >= c.windowEnd(r):
-    c.forget(p.id)
-    await c.answer(queryId, "The undo time is over")
     await c.edit(chat, message, c.render(r))
     return
   if not c.st.undoReview(p.id, p.decision):
@@ -340,20 +390,33 @@ proc handleCallback*(c: Controller, q: JsonNode) {.async.} =
   else: await c.decide(queryId, chat, message, p, r)
 
 proc tick*(c: Controller) {.async.} =
-  ## Take the Undo button away from decisions whose window has closed, or
-  ## that changed elsewhere (the state says which).
+  ## Bring each followed review message up to date: when its decision changed
+  ## (the bot claimed the post, or the screen undid it), and once when an
+  ## approval's window closes. Each row is read again just before its edit.
   let at = c.now()
-  var due: seq[(OpenUndo, bool, Review)]
+  var todo: seq[(OpenUndo, Review)]
   var keep: seq[OpenUndo]
+  var drops: seq[int64]
   for o in c.open:
     var (found, r) = (false, Review())
     try: (found, r) = c.st.reviewById(o.review)
     except CatchableError: discard
-    if found and r.status == o.decision and c.windowEnd(r) > at: keep.add o
-    else: due.add (o, found, r)
+    if not found: drops.add o.review
+    elif at - o.since > followSeconds or r.status != o.decision: todo.add (o, r)
+    elif o.decision == "to_send" and not o.shownDue and at >= c.windowEnd(r):
+      var o = o
+      o.shownDue = true
+      todo.add (o, r)
+    else: keep.add o
   c.open = keep
-  for (o, found, r) in due:
+  for id in drops: c.forget(id)
+  for (o, before) in todo:
     try:
+      # read again: an earlier edit's wait may have let the row change since `before`
+      discard before
+      let (found, r) = c.st.reviewById(o.review)
+      if found and r.status == o.decision and at - o.since <= followSeconds: c.keepOpen o
+      else: c.forget(o.review)
       if found: await c.edit(o.chat, o.message, c.render(r))
     except CatchableError as e: c.say "   (bot: " & e.msg.splitLines()[0] & ")"
 
@@ -428,7 +491,7 @@ proc statsText*(c: Controller): string =
   lines.join("\n")
 
 proc helpText*(c: Controller): string =
-  let wait = c.cfg.undoSeconds
+  let wait = c.undoSeconds()
   "This bot tells you about tele-notify's posts, and takes these commands:\n" &
   "/status: is it running, dry run or real, its version, what's waiting\n" &
   "/stats: today's and the last 7 days' numbers\n" &
@@ -473,17 +536,26 @@ proc setCommands*(c: Controller) {.async.} =
                     {"command": "help", "description": "What this bot does"}]
   let r = await c.call("setMyCommands", @{"commands": $commands,
                                           "scope": $(%*{"type": "chat", "chat_id": owner})})
-  if r.ok: c.commandsSet = true
-  else: c.say &"   (bot: could not set its command menu: {reason(r)})"
+  if r.ok:
+    c.commandsSet = true
+    c.commandsFailing = false
+  elif not c.commandsFailing:          # once until it works (it's tried after each poll)
+    c.commandsFailing = true
+    c.say &"   (bot: could not set its command menu: {reason(r)}. Trying again after each poll)"
 
 # ------------------------------------------------------------- the polling
 
 proc pollOnce*(c: Controller): Future[int] {.async.} =
   ## One getUpdates, and each update handled. Returns how long to wait
   ## before the next one, in ms (0: at once).
-  var params = @{"timeout": $c.pollSeconds, "allowed_updates": """["message","callback_query"]"""}
-  let offset = c.st.getMeta(offsetKey)
-  if offset != "": params.add ("offset", offset)
+  # The first poll of a run asks without an offset and without waiting: an
+  # offset ahead of Telegram's numbering (another bot, or Telegram starting
+  # again after a quiet week) would confirm, and so lose, every new update.
+  let peek = not c.peeked
+  var params = @{"timeout": (if peek: "0" else: $c.pollSeconds),
+                 "allowed_updates": """["message","callback_query"]"""}
+  let saved = c.st.getMeta(c.offKey)
+  if not peek and saved != "": params.add ("offset", saved)
   let r = await c.call("getUpdates", params, poll = true)
   if c.stop[]: return 0       # stopping: these updates come again at the next start
   var updates: JsonNode
@@ -512,10 +584,36 @@ proc pollOnce*(c: Controller): Future[int] {.async.} =
     c.failing = false
   c.backoffMs = firstBackoffMs
   if not c.commandsSet: await c.setCommands()
+  var skipBelow = 0'i64
+  if peek:
+    c.peeked = true
+    if saved != "":
+      var s = 0'i64
+      try: s = parseBiggestInt(saved)
+      except ValueError: discard
+      # Updates below the saved number are ones handled before the last stop
+      # but not confirmed yet; the last one handled (s - 1) is always among
+      # them. Without it, and nothing at or above s, Telegram's numbering
+      # isn't ours any more: drop the saved number and handle them.
+      var lastHandled, above = false
+      for u in updates:
+        let id = u{"update_id"}.getBiggestInt
+        if id == s - 1: lastHandled = true
+        if id >= s: above = true
+      if updates.len == 0:
+        c.st.deleteMeta(c.offKey)          # nothing waiting: nothing to confirm
+      elif s > 0 and not lastHandled and not above:
+        c.say "   (bot buttons and commands: the saved update number " & $s & " was ahead of " &
+              "Telegram's (a new bot, or Telegram numbering again after a quiet week): it was dropped)"
+        c.st.deleteMeta(c.offKey)
+      else: skipBelow = s
+  elif updates.len == 0 and saved != "":
+    c.st.deleteMeta(c.offKey)              # that poll confirmed everything handled
   for u in updates:
     if c.stop[]: break
     let id = u{"update_id"}.getBiggestInt
-    c.st.setMeta(offsetKey, $(id + 1))   # first: an update that fails isn't handled again and again
+    if id < skipBelow: continue            # handled before the last stop
+    c.st.setMeta(c.offKey, $(id + 1))   # first: an update that fails isn't handled again and again
     c.busy = true
     try: await c.handleUpdate(u)
     except CatchableError as e: c.say "   (bot: an update failed: " & e.msg.splitLines()[0] & ")"
@@ -523,7 +621,7 @@ proc pollOnce*(c: Controller): Future[int] {.async.} =
   return 0
 
 proc pruneTokens*(c: Controller) =
-  ## Forget the button tokens of reviews decided over 7 days ago, or gone.
+  ## Forget the button tokens of reviews sent over 7 days ago, or gone.
   ## Never raises.
   try:
     let old = c.now() - keepTokensDays * 86400
@@ -532,7 +630,9 @@ proc pruneTokens*(c: Controller) =
       try: id = parseBiggestInt(key[buttonKeyPrefix.len .. ^1])
       except ValueError: discard
       let (found, r) = c.st.reviewById(id)
-      if not found or (r.status notin ["pending", "to_send", "sending"] and r.decidedAt < old):
+      # Undo stays possible for a match or a discard, as in the screen: only a
+      # sent post's token goes
+      if not found or (r.status == "sent" and r.decidedAt < old):
         c.st.deleteMeta(key)
   except CatchableError as e: c.say "   (bot: could not clear old button tokens: " & e.msg.splitLines()[0] & ")"
 
@@ -551,6 +651,7 @@ proc windows(c: Controller) {.async.} =
 proc run*(c: Controller) {.async.} =
   ## Read your bot's chat until `stop`. Never raises.
   c.pruneTokens()
+  c.loadOpen()        # what the last run was following: brought up to date by the first tick
   asyncCheck c.windows()
   while not c.stop[]:
     var wait = 0

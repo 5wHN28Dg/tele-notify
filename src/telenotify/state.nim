@@ -10,7 +10,7 @@
 ## | `processed` | every message judged: chat, id, verdict, role, reasons, when, and the post's own Telegram date (`posted_at`, for forwarding latency, #74). Lets the bot skip messages it has already seen (restarts, the startup backlog overlapping live updates) and gives the numbers for `telenotify stats` (#12–#15) |
 ## | `published` | the text of what was published, for duplicate detection |
 ## | `reviews` | the review queue: unclear posts waiting for you to send or discard them (`telenotify review`). Your decisions double as labels for the test corpus. An approved post waits `undoWindowSeconds` (`send_after`) before the bot sends it, so it can be taken back (#62) |
-## | `meta` | small values: the last heartbeat (downtime alerts), the watched chats you lost access to (`chat_access:<chat>`), your user id for your own bot (`notify_chat_id`), the next update to read from its chat (`bot_updates_offset`) and each review's button token (`review_button:<id>`, #160) |
+## | `meta` | small values: the last heartbeat (downtime alerts), the watched chats you lost access to (`chat_access:<chat>`), your user id for your own bot (`notify_chat_id`), the next update to read from its chat (`bot_updates_offset:<bot id>`), each review's button token (`review_button:<id>`) and the review messages being followed (`review_undo:<id>`, #160) |
 ##
 ## You can open the file with any SQLite tool (`sqlite3 state.sqlite3`).
 ##
