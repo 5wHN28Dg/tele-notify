@@ -19,6 +19,7 @@ from telenotify_tui.screens.search import (
     JUDGE_CANCELLED_BOX,
     JUDGE_CANCELLED_CHANGED,
     SearchPane,
+    cancel_note,
     row_key,
 )
 from telenotify_tui.store import Store
@@ -740,7 +741,7 @@ async def test_a_queued_rejudge_is_dropped_when_a_filter_changes(paths, tmp_path
             app.query_one("#verdict", Select).value = "publish"   # a newer, fast search
             await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
                         "the filtered results show")
-            assert text_of(app, "#judge-dropped") == JUDGE_CANCELLED_CHANGED
+            assert text_of(app, "#judge-dropped") == cancel_note(JUDGE_CANCELLED_CHANGED, False)
             assert app.focused is table
             release.set()
             await settle(app, pilot)
@@ -775,9 +776,11 @@ async def test_a_queued_rejudge_still_runs_for_the_same_search(paths, tmp_path, 
 
 
 @pytest.mark.parametrize("how", ["click", "shift+tab"])
-async def test_a_queued_rejudge_is_dropped_when_you_go_back_to_the_box(paths, tmp_path, monkeypatch, how):
-    """Enter, j (it waits), then back to the box by a click and, separately, by
-    shift+tab, without typing: no re-judge runs, and the note says why (#155)."""
+@pytest.mark.parametrize("key", ["j", "J"])
+async def test_a_queued_rejudge_is_dropped_when_you_go_back_to_the_box(paths, tmp_path, monkeypatch, how, key):
+    """Enter, j or J (it waits), then back to the box by a click and, separately, by
+    shift+tab, without typing: no re-judge runs, and the note says why and names
+    the key that was dropped, so J's link-following isn't lost (#155)."""
     calls = judge_calls(monkeypatch)
     queries, release = gated_location(monkeypatch)
     no_typing_search(monkeypatch)
@@ -785,8 +788,8 @@ async def test_a_queued_rejudge_is_dropped_when_you_go_back_to_the_box(paths, tm
     async with app.run_test(size=(120, 40)) as pilot:
         try:
             pane, box, _table = await enter_on_slow_location(app, pilot, queries)
-            await pilot.press("j")
-            await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+            await pilot.press(key)
+            await until(pilot, lambda: pane._deferred_judge is (key == "J"), "the key waits for the results")
             if how == "click":
                 await pilot.click("#q")
             else:
@@ -798,7 +801,7 @@ async def test_a_queued_rejudge_is_dropped_when_you_go_back_to_the_box(paths, tm
                         "the Enter's results show")
             await settle(app, pilot)
             assert calls == []
-            assert text_of(app, "#judge-dropped") == JUDGE_CANCELLED_BOX
+            assert text_of(app, "#judge-dropped") == cancel_note(JUDGE_CANCELLED_BOX, key == "J")
             assert text_of(app, "#judge-result").strip() == ""
             assert app.focused is box
         finally:
@@ -933,15 +936,21 @@ async def test_a_newer_j_replaces_a_waiting_one_quietly(paths, tmp_path, monkeyp
             filtered.set()
 
 
-async def dropped_by_a_click(app, pilot, queries, release):
+async def dropped_by_a_click(app, pilot, queries, release, slow: str = "location"):
     """Enter, j (it waits), a click back into the box, and the results land."""
-    pane, box, _table = await enter_on_slow_location(app, pilot, queries)
+    pane = await open_search(app, pilot)
+    box = app.query_one("#q", Input)
+    table = app.query_one("#results", DataTable)
+    box.focus()
+    await pilot.press(*slow, "enter")
+    await until(pilot, lambda: slow in queries and app.focused is table,
+                "the slow search started and Enter moved to the results")
     await pilot.press("j")
     await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
     await pilot.click("#q")
     await until(pilot, lambda: app.focused is box and move_cancelled(pane), "the click put the focus back")
     release.set()
-    await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+    await until(pilot, lambda: pane._pending is None and "result" in text_of(app, "#count"),
                 "the Enter's results show")
     await settle(app, pilot)
     return pane
@@ -969,7 +978,7 @@ async def test_the_cancel_note_is_drawn_whole(paths, tmp_path, monkeypatch, size
             await dropped_by_a_click(app, pilot, queries, release)
             await until(pilot, lambda: app.query_one("#detail").region.contains_region(
                 app.query_one("#judge-dropped").region), "the note scrolled into sight")
-            assert drawn(app, "#judge-dropped") == JUDGE_CANCELLED_BOX
+            assert drawn(app, "#judge-dropped") == cancel_note(JUDGE_CANCELLED_BOX, False)
         finally:
             release.set()
 
@@ -1002,6 +1011,71 @@ async def test_the_cancel_note_is_readable(paths, tmp_path, monkeypatch, theme, 
             assert worst >= 4.5, f"{theme}, NO_COLOR={no_color}: {worst:.2f}:1"
         finally:
             release.set()
+
+
+def detail_lines(app) -> list[str]:
+    """The detail panel's lines as drawn."""
+    from audit import svg
+    w, h = app.size
+    lines = svg.text(app.export_screenshot(), w, h).splitlines()
+    r = app.query_one("#detail").region
+    return [line[r.x:r.right] for line in lines[r.y:r.bottom]]
+
+
+async def test_the_cancel_note_and_the_verdict_are_both_in_sight_at_80x24(paths, tmp_path, monkeypatch):
+    """One result lands after a dropped j: the panel isn't scrolled, and both the
+    note and the post's verdict line are drawn."""
+    judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(80, 24)) as pilot:
+        try:
+            await dropped_by_a_click(app, pilot, queries, release)
+            assert "1 result" in text_of(app, "#count")
+            detail = app.query_one("#detail")
+            assert detail.scroll_y == 0
+            shown = detail_lines(app)
+            assert any("Re-judge cancelled" in line for line in shown), shown
+            assert any("verdict: publish" in line for line in shown), shown
+        finally:
+            release.set()
+
+
+async def test_another_post_is_shown_from_its_top_at_80x24(paths, tmp_path, monkeypatch):
+    """After a dropped j, with the panel scrolled down, the next row's post is shown
+    from its top: its chat, time and verdict are in sight."""
+    judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch, "Basra")
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(80, 24)) as pilot:
+        try:
+            pane = await dropped_by_a_click(app, pilot, queries, release, "Basra")
+            assert "2 results" in text_of(app, "#count")
+            detail = app.query_one("#detail")
+            detail.scroll_end(animate=False)
+            await until(pilot, lambda: detail.scroll_y > 0, "the panel scrolled down")
+            first = pane._selected.msg_id
+            app.query_one("#results", DataTable).focus()
+            await pilot.press("down")
+            await until(pilot, lambda: pane._selected.msg_id != first, "the next post is shown")
+            await until(pilot, lambda: detail.scroll_y == 0, "the panel is back at its top")
+            shown = detail_lines(app)
+            assert any("verdict:" in line for line in shown), shown
+        finally:
+            release.set()
+
+
+def test_the_cancel_note_says_where_to_press_which_key():
+    """In the box j types a letter, so the note says to press it in the results;
+    a dropped J says J, so following the links isn't lost."""
+    assert cancel_note(JUDGE_CANCELLED_BOX, False) == (
+        "Re-judge cancelled: you went back to the search box. "
+        "Select a post in the results and press j to re-judge it.")
+    assert cancel_note(JUDGE_CANCELLED_CHANGED, True) == (
+        "Re-judge cancelled: you changed the search. "
+        "Select a post in the results and press J to re-judge it following its links.")
 
 
 async def test_searching_note_is_readable(paths, monkeypatch):
