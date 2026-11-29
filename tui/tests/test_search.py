@@ -385,17 +385,18 @@ async def test_a_newer_search_wins_over_a_slower_older_one(paths, monkeypatch):
 
 
 def gated_location(monkeypatch, slow: str = "location") -> tuple[list[str], threading.Event]:
-    """Make the search for `slow` wait for the returned event, so it is surely
-    still running while the test acts; record every query searched."""
+    """Make the search for `slow` with no verdict filter wait for the returned
+    event, so it is surely still running while the test acts; record every
+    query searched."""
     search = search_data.search
     queries: list[str] = []
     release = threading.Event()
 
-    def slow_for_location(store, query, *a, **k):
+    def slow_for_location(store, query, verdict=None, *a, **k):
         queries.append(query)
-        if query == slow:
+        if query == slow and verdict is None:
             release.wait(10)
-        return search(store, query, *a, **k)
+        return search(store, query, verdict, *a, **k)
 
     monkeypatch.setattr(search_data, "search", slow_for_location)
     return queries, release
@@ -520,6 +521,65 @@ async def test_ctrl_r_after_enter_keeps_the_move_to_the_results(paths, monkeypat
             release.set()
             await until(pilot, lambda: pane._pending is None and "0 results" in text_of(app, "#count"),
                         "the empty results show")
+            assert app.focused is box
+        finally:
+            release.set()
+
+
+async def test_a_filter_changed_after_enter_does_not_inherit_its_move(paths, monkeypatch):
+    """With an empty table, Enter on a slow query (the focus stays in the box),
+    then a changed verdict filter: that newer search, with other filters, must
+    not move the focus to its results."""
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            box.focus()
+            await pilot.press(*"zzz", "enter")
+            await until(pilot, lambda: "zzz" in queries and pane._pending is None
+                        and "0 results" in text_of(app, "#count"), "the empty results show")
+            box.value = ""
+            await pilot.press(*"location", "enter")    # slow; the table is empty, so the focus stays
+            await until(pilot, lambda: "location" in queries, "the slow search started")
+            app.query_one("#verdict", Select).value = "publish"   # a newer, fast search
+            box.focus()
+            await until(pilot, lambda: app.focused is box, "the box has the focus again")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the filtered results show")
+            await settle(app, pilot)
+            assert app.focused is box
+        finally:
+            release.set()
+
+
+async def test_results_landing_before_a_typed_letter_is_handled_keep_the_focus(paths, monkeypatch):
+    """A letter is in the box but its Changed hasn't reached the pane when the
+    Enter's results are applied: they must not take the focus (#149)."""
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            table = app.query_one("#results", DataTable)
+            box.focus()
+            await pilot.press(*"location", "enter")    # slow; rows are shown, so Enter moves at once
+            await until(pilot, lambda: "location" in queries and app.focused is table,
+                        "the slow search started and Enter moved to the results")
+            box.focus()
+            await until(pilot, lambda: app.focused is box, "the box has the focus again")
+            assert pane._pending is not None and pane._pending[2]
+            rows = list(pane._rows.values())
+            box.insert_text_at_cursor("x")             # what a key press does; its Changed is only queued
+            pane._apply(pane._generation, None, rows, "")   # the worker's results land first
+            assert app.focused is box
+            release.set()                              # (settle waits for the slow thread)
+            await settle(app, pilot)
             assert app.focused is box
         finally:
             release.set()

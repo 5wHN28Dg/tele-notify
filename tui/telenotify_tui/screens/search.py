@@ -340,8 +340,10 @@ class SearchPane(Vertical):
                note: str = "") -> None:
         if generation != self._generation or not self.is_mounted:
             return   # a newer search is on its way
-        # the move as it is now: typing in the box since Enter cancelled it (#149)
-        focus_results = self._pending is not None and self._pending[2]
+        # the move as it is now: typing in the box since Enter cancelled it (#149),
+        # and so does a letter already in the box whose Changed hasn't reached us yet
+        focus_results = (self._pending is not None and self._pending[2]
+                         and self.query_one("#q", Input).value.strip() == self._pending[0][0])
         self._pending = None
         if chats is not None:
             self._apply_chats(chats)
