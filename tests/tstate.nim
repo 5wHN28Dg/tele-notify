@@ -172,9 +172,10 @@ suite "state":
     check problemText("x. ..") == "x. .."
     check problemText("error:") == "error: unknown error"     # a bare lead-in
     # the property: for seeded messages of awkward pieces, problemText's output is as comparable
-    # leaves it, and the same message twice folds into one counted part
+    # leaves it, and the same message two and three times folds into one counted part (#146)
     const pieces = [".", " ", "\t", "\n", ";", "; ", "(", ")", "tries", "try", ":", "error", "could not send",
-                    "not posted", "1", "2", " (", "وظيفة", "..", "…", "x"]
+                    "not posted", "1", "2", " (", "وظيفة", "..", "…", "x",
+                    "error (2 tries):", " (1 try)"]   # whole counts too: a problem may look counted (#146)
     var rng = initRand(80142)
     for _ in 1 .. 3000:
       var m = ""
@@ -184,11 +185,24 @@ suite "state":
       for held in [false, true]:
         let once = withProblem("role", m, held)
         let twice = withProblem(once, m, held)
+        let thrice = withProblem(twice, m, held)
         let folded = twice.split("; ").len == once.split("; ").len and
-                     twice.count("(2 tries)") == once.count("(2 tries)") + 1
+                     twice.count("(2 tries)") == once.count("(2 tries)") + 1 and
+                     thrice.split("; ").len == once.split("; ").len and
+                     thrice.count("(3 tries)") == once.count("(3 tries)") + 1
         if not folded:
-          checkpoint "message: " & m.escape & " held: " & $held & "\n once: " & once & "\n twice: " & twice
+          checkpoint "message: " & m.escape & " held: " & $held & "\n once: " & once & "\n twice: " & twice &
+                     "\n thrice: " & thrice
         check folded
+
+  test "a problem shaped like a counted lead-in keeps folding; an older \";\" row folds (#146)":
+    var r = "role"
+    for _ in 1 .. 3: r = withProblem(r, "error (2 tries):", heldBack = true)
+    check r == "role; error (2 tries): (3 tries)"
+    check withProblem(r, "error (2 tries):", heldBack = true) == "role; error (2 tries): (4 tries)"
+    # an older bot kept a closing ";": it's the same reason, with no ";;" shown
+    check withProblem("role; could not send: x;", "x") == "role; could not send (2 tries): x"
+    check withProblem("role; error: x;", "x;") == "role; error (2 tries): x"
 
   test "alerts are kept for the terminal screen, newest first":
     st.addAlert("first")
