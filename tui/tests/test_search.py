@@ -1078,6 +1078,96 @@ def test_the_cancel_note_says_where_to_press_which_key():
         "Select a post in the results and press J to re-judge it following its links.")
 
 
+def test_the_cancel_note_names_the_palette_command_with_the_letter_keys_off():
+    """With the letter keys off (#140) j and J do nothing, so the next step is the
+    palette's command, by the name the palette shows."""
+    assert cancel_note(JUDGE_CANCELLED_BOX, False, letters=False) == (
+        "Re-judge cancelled: you went back to the search box. "
+        "Select a post in the results and use ctrl+p, Search: Re-judge, to re-judge it.")
+    assert cancel_note(JUDGE_CANCELLED_CHANGED, True, letters=False) == (
+        "Re-judge cancelled: you changed the search. Select a post in the results "
+        "and use ctrl+p, Search: Re-judge + links, to re-judge it following its links.")
+
+
+@pytest.mark.parametrize("follow_links", [False, True])
+async def test_a_rejudge_queued_from_the_palette_is_dropped_with_the_palettes_words(
+        paths, tmp_path, monkeypatch, follow_links):
+    """Letter keys off from the start: the re-judge is queued from the palette, and
+    the note that drops it names that palette command, which exists under that name."""
+    from telenotify_tui import prefs
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    paths = fake_binary(paths, tmp_path)
+    prefs.save(paths.config, prefs.Prefs(letter_keys=False))
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            assert not app.letter_keys
+            pane, box, _table = await enter_on_slow_location(app, pilot, queries)
+            title = "Search: Re-judge + links" if follow_links else "Search: Re-judge"
+            command = next(c for c in app.get_system_commands(app.screen) if c.title == title)
+            await command.callback()
+            await until(pilot, lambda: pane._deferred_judge is follow_links, "the re-judge waits for the results")
+            await pilot.click("#q")
+            await until(pilot, lambda: app.focused is box and move_cancelled(pane), "the click put the focus back")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            await settle(app, pilot)
+            assert calls == []
+            shown = text_of(app, "#judge-dropped")
+            assert shown == cancel_note(JUDGE_CANCELLED_BOX, follow_links, letters=False)
+            assert f"use ctrl+p, {title}, to" in shown and "press" not in shown
+        finally:
+            release.set()
+
+
+async def test_a_shown_cancel_note_follows_the_letter_keys_switch(paths, tmp_path, monkeypatch):
+    """The switch flipped while the note shows, with no post selected (an empty table)
+    and with one: the note stays and names the keys as they are now, as #137's
+    other notes do, also when it is said again over the results that land."""
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            box.focus()
+            await pilot.press(*"zzz", "enter")
+            await until(pilot, lambda: "zzz" in queries and pane._pending is None
+                        and "0 results" in text_of(app, "#count"), "the empty results show")
+            box.value = ""
+            await pilot.press(*"location", "enter")    # slow; the table is empty, so the focus stays
+            await until(pilot, lambda: "location" in queries and pane._pending is not None
+                        and pane._pending[2], "the slow search started, its move still on")
+            pane.action_rejudge(False)                 # what ctrl+p, Search: Re-judge does here
+            assert pane._deferred_judge is False
+            await pilot.press("x")                     # typing drops it
+            await until(pilot, lambda: pane._deferred_judge is None, "the typing dropped the re-judge")
+            assert pane._selected is None
+            on = cancel_note(JUDGE_CANCELLED_CHANGED, False)
+            off = cancel_note(JUDGE_CANCELLED_CHANGED, False, letters=False)
+            assert text_of(app, "#judge-dropped") == on
+            app.set_letter_keys(False)
+            await pilot.pause()
+            assert app.query_one("#judge-dropped").display
+            assert text_of(app, "#judge-dropped") == off
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            await settle(app, pilot)
+            assert pane._selected is not None and text_of(app, "#judge-dropped") == off
+            app.set_letter_keys(True)
+            await pilot.pause()
+            assert text_of(app, "#judge-dropped") == on
+            assert calls == []
+        finally:
+            release.set()
+
+
 async def test_searching_note_is_readable(paths, monkeypatch):
     """The loading note keeps #count's own muted colour: dim on top of it fails contrast (A1)."""
     slow_queries(monkeypatch)

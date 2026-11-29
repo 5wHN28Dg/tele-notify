@@ -46,11 +46,16 @@ JUDGE_CANCELLED_CHANGED = "you changed the search"
 JUDGE_CANCELLED_BOX = "you went back to the search box"
 
 
-def cancel_note(why: str, follow_links: bool) -> str:
+def cancel_note(why: str, follow_links: bool, letters: bool = True) -> str:
     """Why a j / J waiting for Enter's results was dropped, and the next step (in the
-    box j types a letter, so it says where to press it)."""
-    key, what = ("J", "re-judge it following its links") if follow_links else ("j", "re-judge it")
-    return f"Re-judge cancelled: {why}. Select a post in the results and press {key} to {what}."
+    box j types a letter, so it says where to press it). With the letter keys off
+    (#140), j and J do nothing, so the step names the palette's command instead."""
+    key, command, what = (("J", "Search: Re-judge + links", "re-judge it following its links") if follow_links
+                          else ("j", "Search: Re-judge", "re-judge it"))
+    step = f"press {key} to {what}" if letters else f"use ctrl+p, {command}, to {what}"
+    return f"Re-judge cancelled: {why}. Select a post in the results and {step}."
+
+
 LOCK_WAIT_SECONDS = 10      # how long a search waits for the bot's lock in all,
 LOCK_STEP_SECONDS = 0.25    # in steps this long, checking whether it was replaced
 CHATS_LOADING = "loading chats…"
@@ -178,7 +183,9 @@ class SearchPane(Vertical):
         self._generation = 0     # the newest search started; older results are dropped
         self._pending: tuple | None = None   # (filters, with chats, after Enter) of the search still reading
         self._deferred_judge: bool | None = None   # j / J pressed while Enter's search ran
-        self._judge_dropped = ""   # why that j / J was dropped, shown until the next results are in
+        # (why, J or j) of a j / J that was dropped, to say again over the next results that land
+        self._judge_dropped: tuple[str, bool] | None = None
+        self._dropped_shown: tuple[str, bool] | None = None   # the one #judge-dropped shows now
         self._last_focus = None    # the last widget on this screen that had the focus
         self._chats_waiting: list[tuple[int, str]] | None = None   # read while the chat drop-down was open
         self._chats_shown = False   # the drop-down still says "loading chats…"
@@ -380,7 +387,7 @@ class SearchPane(Vertical):
         dropped = self._judge_dropped or dropped
         if dropped:   # filling cleared the note: say it once more, over these results
             self._show_dropped(dropped)
-            self._judge_dropped = ""
+            self._judge_dropped = None
         count = self.query_one("#count", Static)
         if note:
             self.query_one("#search-detail-head", Static).update(Text(note, style="bold"))
@@ -441,24 +448,26 @@ class SearchPane(Vertical):
         """A j / J waiting for Enter's results applies only to that search: drop it, and say so."""
         if self._deferred_judge is None:
             return
-        note = cancel_note(why, self._deferred_judge)
+        dropped = (why, self._deferred_judge)
         self._deferred_judge = None
         self._judge_say("")
-        self._show_dropped(note)
-        self._judge_dropped = note
+        self._show_dropped(dropped)
+        self._judge_dropped = dropped
 
-    def _show_dropped(self, why: str) -> None:
-        """The cancel note, in the theme's own text colour (readable in both themes and
-        under NO_COLOR) and in a Static that wraps: the PostView of a re-judge doesn't."""
+    def _show_dropped(self, dropped: tuple[str, bool] | None) -> None:
+        """The cancel note (none for None), its keys as the letter-keys switch is now, in
+        the warning tone (readable in both themes and under NO_COLOR, #139) and in a
+        Static that wraps: the PostView of a re-judge doesn't."""
+        self._dropped_shown = dropped
         note = self.query_one("#judge-dropped", Static)
-        note.update(Text(why))
-        note.display = bool(why)
+        note.update(Content.styled(cancel_note(*dropped, self.app.letter_keys), "$tn-warning") if dropped else "")
+        note.display = dropped is not None
 
     def _judge_say(self, content) -> None:
         """Write the re-judge area. Anything written there replaces a cancel note,
         also one still waiting to be said again over the next results."""
-        self._judge_dropped = ""
-        self._show_dropped("")
+        self._judge_dropped = None
+        self._show_dropped(None)
         self.query_one("#judge-result", Static).update(content)
 
     def _focus_moved(self, widget) -> None:
@@ -568,7 +577,9 @@ class SearchPane(Vertical):
         self.query_one("#rejudge", Button).label = "Re-judge now" + self.app.key_hint(" (j)")
         self.query_one("#rejudge-links", Button).label = "+ links" + self.app.key_hint(" (J)")
         if self._selected is None:
-            self._show_detail(None)
+            self._show_detail(None, keep_result=True)   # nothing selected: only the paste hint changes
+        if self._dropped_shown is not None:
+            self._show_dropped(self._dropped_shown)   # the cancel note names the keys as they are now
 
     def action_copy_post(self) -> None:
         """Copy the selected post's text, as stored (reading order, not the order it is drawn in)."""
@@ -583,7 +594,7 @@ class SearchPane(Vertical):
         if self.has_class("pasting"):
             self._judge_paste(follow_links)
             return
-        self._judge_dropped = ""   # a newer j: an older one's cancel note is old news
+        self._judge_dropped = None   # a newer j: an older one's cancel note is old news
         if self._pending is not None and self._pending[2]:
             self._deferred_judge = follow_links   # pressed after Enter: judge the new first result
             return
