@@ -976,6 +976,21 @@ async def test_holding_ctrl_q_asks_once(paths, cfg_path):
         assert not isinstance(app.screen, ConfirmModal) and app.is_running and pane.dirty
 
 
+async def test_holding_ctrl_q_then_y_quits(paths, cfg_path):
+    """#92: after a held ctrl+q, one y answers the one quit question and quits; no second
+    question is left underneath to ask again."""
+    app = TeleNotifyApp(replace(paths, config=cfg_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        pane = await open_settings(pilot)
+        await add_keyword(pilot, pane, "roles", "level_keywords_en", "new grad")
+        await pilot.press("ctrl+q", "ctrl+q", "ctrl+q", "ctrl+q")
+        await pilot.pause()
+        assert sum(isinstance(s, ConfirmModal) for s in app.screen_stack) == 1
+        await pilot.press("y")
+        await pilot.pause()
+        assert not app.is_running
+
+
 async def test_ctrl_q_over_another_question_still_asks_to_quit(paths, cfg_path):
     """#92 review run 1: only the quit question itself stops a second one; over the revert
     question (or any other), ctrl+q opens the quit question as before."""
