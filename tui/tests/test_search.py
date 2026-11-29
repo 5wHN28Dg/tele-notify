@@ -8,7 +8,7 @@ import traceback
 from typing import Self
 
 import pytest
-from conftest import BAD, GOOD, UNCLEAR
+from conftest import BAD, GOOD, UNCLEAR, until
 from textual.widgets import Button, DataTable, Input, Select, Static, TextArea
 
 from telenotify_tui import bot
@@ -328,17 +328,6 @@ async def test_start_up_runs_no_search_before_the_tab_is_shown(paths, monkeypatc
         await pilot.press("3")
         await settle(app, pilot)
         assert len(threads) == 2   # the chat list and one search
-
-
-async def until(pilot, ready, what: str) -> None:
-    """Wait until `ready()` holds. Pilot's own waits can return early on a busy
-    machine (they judge "idle" by CPU time), so a step that must have happened
-    is waited for by its result."""
-    for _ in range(200):
-        if ready():
-            return
-        await pilot.pause(0.01)
-    raise AssertionError(f"never happened: {what}")
 
 
 async def test_a_newer_search_wins_over_a_slower_older_one(paths, monkeypatch):

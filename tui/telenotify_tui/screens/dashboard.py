@@ -750,6 +750,13 @@ class DashboardPane(Vertical):
         elif again:
             self._read_again = True
 
+    def _live(self) -> bool:
+        """Mounted and not being taken down. Quitting (or removing this pane) takes its
+        widgets away first and stops its workers only after them; a read that ends in
+        between must not touch the widgets already gone (#143). `is_mounted` stays true
+        all that time, so it can't tell."""
+        return self.is_mounted and not (self._closing or self._pruning)
+
     @work(exclusive=True, group="dash-state")
     async def _load_state(self) -> None:
         self._reading = True
@@ -765,7 +772,7 @@ class DashboardPane(Vertical):
                 self._counted = (choice, time.monotonic(), snap.period, snap.period_cost)
         finally:
             self._reading = False
-        if self.is_mounted:
+        if self._live():
             self._apply(snap)
             if self._read_again:
                 self._read_again = False
@@ -780,7 +787,7 @@ class DashboardPane(Vertical):
                 return "unknown"
         states = await asyncio.gather(*(one(m) for m in bot.SERVICES))
         self.services = dict(zip(bot.SERVICES, states))
-        if self.is_mounted:
+        if self._live():
             self._show_status()
 
     # ---------------------------------------------------------- render

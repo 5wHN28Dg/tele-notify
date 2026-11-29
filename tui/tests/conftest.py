@@ -191,3 +191,14 @@ def decided_states(state: Path, now: int) -> Path:
     db.commit()
     db.close()
     return state
+
+
+async def until(pilot, ready, what: str) -> None:
+    """Wait until `ready()` holds. Pilot's own waits can return early on a busy
+    machine (they judge "idle" by CPU time), so a step that must have happened
+    is waited for by its result."""
+    for _ in range(200):
+        if ready():
+            return
+        await pilot.pause(0.01)
+    raise AssertionError(f"never happened: {what}")
