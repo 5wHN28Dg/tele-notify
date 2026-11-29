@@ -58,6 +58,7 @@ suite "merge":
     check lineId("{\"id\": \"-1:2\"}") == some("-1:2")
     check lineId("{\"id\": true}") == some("True")
     check lineId("\xff{\"id\": 1}").isNone
+    check lineId("{\"id\": \"-1:\xff\"}").isNone   # JSON, but not UTF-8: Python can't read it
     check lineId("{\"text\": 1}").isNone
 
 suite "pull over ssh":
