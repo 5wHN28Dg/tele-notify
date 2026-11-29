@@ -7,6 +7,7 @@ import time
 import traceback
 from typing import Self
 
+import pytest
 from conftest import BAD, GOOD, UNCLEAR
 from textual.widgets import Button, DataTable, Input, Select, Static, TextArea
 
@@ -14,7 +15,13 @@ from telenotify_tui import bot
 from telenotify_tui.app import TeleNotifyApp
 from telenotify_tui.postview import PostView
 from telenotify_tui.screens import search_data
-from telenotify_tui.screens.search import SearchPane, row_key
+from telenotify_tui.screens.search import (
+    JUDGE_CANCELLED_BOX,
+    JUDGE_CANCELLED_CHANGED,
+    SearchPane,
+    cancel_note,
+    row_key,
+)
 from telenotify_tui.store import Store
 
 
@@ -558,7 +565,287 @@ async def test_a_filter_changed_after_enter_does_not_inherit_its_move(paths, mon
 
 async def test_results_landing_before_a_typed_letter_is_handled_keep_the_focus(paths, monkeypatch):
     """A letter is in the box but its Changed hasn't reached the pane when the
-    Enter's results are applied: they must not take the focus (#149)."""
+    Enter's results are applied: they must not take the focus (#149). With an
+    empty table Enter leaves the focus in the box (going back to the box by click
+    or shift+tab cancels the move by itself, #156)."""
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            rows = list(pane._rows.values())
+            box.focus()
+            await pilot.press(*"zzz", "enter")
+            await until(pilot, lambda: "zzz" in queries and pane._pending is None
+                        and "0 results" in text_of(app, "#count"), "the empty results show")
+            box.value = ""
+            await pilot.press(*"location", "enter")    # slow; the table is empty, so the focus stays
+            await until(pilot, lambda: "location" in queries and pane._pending is not None
+                        and pane._pending[2], "the slow search started, its move still on")
+            assert app.focused is box
+            box.insert_text_at_cursor("x")             # what a key press does; its Changed is only queued
+            pane._apply(pane._generation, None, rows, "")   # the worker's results land first
+            assert app.focused is box
+            release.set()                              # (settle waits for the slow thread)
+            await settle(app, pilot)
+            assert app.focused is box
+        finally:
+            release.set()
+
+
+def move_cancelled(pane) -> bool:
+    """The box got the focus back and the pane has handled it: Enter's move is off."""
+    return pane._pending is not None and not pane._pending[2]
+
+
+async def enter_on_slow_location(app, pilot, queries):
+    """Rows are shown, so Enter on the slow "location" moves to the results at once."""
+    pane = await open_search(app, pilot)
+    box = app.query_one("#q", Input)
+    table = app.query_one("#results", DataTable)
+    box.focus()
+    await pilot.press(*"location", "enter")
+    await until(pilot, lambda: "location" in queries and app.focused is table,
+                "the slow search started and Enter moved to the results")
+    return pane, box, table
+
+
+async def shift_tab_to(app, pilot, widget) -> None:
+    """shift+tab until `widget` has the focus (from the results: chat, verdict, box)."""
+    for _ in range(6):
+        was = app.focused
+        await pilot.press("shift+tab")
+        await until(pilot, lambda was=was: app.focused is not was, "shift+tab moved the focus")
+        if app.focused is widget:
+            return
+    raise AssertionError(f"shift+tab never reached {widget}")
+
+
+async def test_a_click_back_into_the_box_keeps_the_focus_there(paths, monkeypatch):
+    """Enter on a slow query, then a click back into the box with no typing: when
+    the results land, the focus stays in the box, and the next j goes into it (#156)."""
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane, box, _table = await enter_on_slow_location(app, pilot, queries)
+            await pilot.click("#q")
+            await until(pilot, lambda: app.focused is box and move_cancelled(pane),
+                        "the click put the focus back in the box")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            assert app.focused is box
+            await pilot.press("j")
+            await until(pilot, lambda: "j" in box.value or app.focused is not box, "the j landed")
+            assert app.focused is box and "j" in box.value
+        finally:
+            release.set()
+
+
+async def test_shift_tab_back_into_the_box_keeps_the_focus_there(paths, monkeypatch):
+    """The same with shift+tab from the results back to the box (#156)."""
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane, box, _table = await enter_on_slow_location(app, pilot, queries)
+            await shift_tab_to(app, pilot, box)
+            await until(pilot, lambda: app.focused is box and move_cancelled(pane),
+                        "shift+tab put the focus back in the box")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            assert app.focused is box
+        finally:
+            release.set()
+
+
+async def test_enter_again_after_going_back_to_the_box_moves_to_the_results(paths, monkeypatch):
+    """Back in the box after Enter, a second Enter still moves to the results:
+    only going back without Enter cancels the move."""
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane, box, table = await enter_on_slow_location(app, pilot, queries)
+            await pilot.click("#q")
+            await until(pilot, lambda: app.focused is box and move_cancelled(pane),
+                        "the click put the focus back in the box")
+            await pilot.press("enter")                 # the same query again
+            await until(pilot, lambda: app.focused is table and pane._pending is not None
+                        and pane._pending[2], "Enter moved to the results again")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the results show")
+            assert app.focused is table
+        finally:
+            release.set()
+
+
+def judge_calls(monkeypatch) -> list[str]:
+    calls: list[str] = []
+
+    async def fake_check(binary, config, text, scrape=False, show_text=False):
+        calls.append(text)
+        return bot.Verdict("publish", ["fake"])
+
+    monkeypatch.setattr(bot, "check", fake_check)
+    return calls
+
+
+async def test_a_queued_rejudge_is_dropped_when_you_go_back_and_type(paths, tmp_path, monkeypatch):
+    """Enter on a slow query, j in the results (it waits for them), then back to
+    the box and type: no re-judge runs, and the note says it was cancelled (#155)."""
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane, box, _table = await enter_on_slow_location(app, pilot, queries)
+            await pilot.press("j")
+            await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+            await pilot.click("#q")
+            await until(pilot, lambda: app.focused is box, "the click put the focus back in the box")
+            await pilot.press("x")
+            await until(pilot, lambda: "x" in box.value, "the letter reached the box")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            assert "Re-judge cancelled" in text_of(app, "#judge-dropped")
+            await settle(app, pilot)
+            assert calls == []
+            assert "Re-judge cancelled" in text_of(app, "#judge-dropped")
+        finally:
+            release.set()
+
+
+async def test_a_queued_rejudge_is_dropped_when_a_filter_changes(paths, tmp_path, monkeypatch):
+    """Enter, j, then a changed verdict filter while the focus stays in the
+    results: the newer search doesn't re-judge, and the note says why (#155)."""
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane, _box, table = await enter_on_slow_location(app, pilot, queries)
+            await pilot.press("j")
+            await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+            app.query_one("#verdict", Select).value = "publish"   # a newer, fast search
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the filtered results show")
+            assert text_of(app, "#judge-dropped") == cancel_note(JUDGE_CANCELLED_CHANGED, False)
+            assert app.focused is table
+            release.set()
+            await settle(app, pilot)
+            assert calls == []
+            assert app.focused is table
+        finally:
+            release.set()
+
+
+async def test_a_queued_rejudge_still_runs_for_the_same_search(paths, tmp_path, monkeypatch):
+    """Enter, j, then ctrl+r (the same search again): the re-judge waits and runs
+    on the first result once it lands, and the focus moves to the results."""
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane, _box, table = await enter_on_slow_location(app, pilot, queries)
+            await pilot.press("j")
+            await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+            await pilot.press("ctrl+r")
+            await until(pilot, lambda: pane._pending is not None and pane._pending[1],
+                        "ctrl+r started the same search again")
+            release.set()
+            await until(pilot, lambda: len(calls) == 1 and "now: publish" in text_of(app, "#judge-result"),
+                        "the queued re-judge ran")
+            assert calls == [pane._selected.text]
+            assert app.focused is table
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("how", ["click", "shift+tab"])
+@pytest.mark.parametrize("key", ["j", "J"])
+async def test_a_queued_rejudge_is_dropped_when_you_go_back_to_the_box(paths, tmp_path, monkeypatch, how, key):
+    """Enter, j or J (it waits), then back to the box by a click and, separately, by
+    shift+tab, without typing: no re-judge runs, and the note says why and names
+    the key that was dropped, so J's link-following isn't lost (#155)."""
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane, box, _table = await enter_on_slow_location(app, pilot, queries)
+            await pilot.press(key)
+            await until(pilot, lambda: pane._deferred_judge is (key == "J"), "the key waits for the results")
+            if how == "click":
+                await pilot.click("#q")
+            else:
+                await shift_tab_to(app, pilot, box)
+            await until(pilot, lambda: app.focused is box and move_cancelled(pane),
+                        "going back put the focus back in the box")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            await settle(app, pilot)
+            assert calls == []
+            assert text_of(app, "#judge-dropped") == cancel_note(JUDGE_CANCELLED_BOX, key == "J")
+            assert text_of(app, "#judge-result").strip() == ""
+            assert app.focused is box
+        finally:
+            release.set()
+
+
+async def test_a_cancel_note_never_covers_a_later_rejudge(paths, tmp_path, monkeypatch):
+    """Enter, j (it waits), back to the box (the j is dropped), back to the
+    results and j again on post 10 (it judges at once): when the search lands
+    with post 10 still selected, its verdict stays and the old cancel note
+    doesn't cover it."""
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane, box, table = await enter_on_slow_location(app, pilot, queries)
+            await pilot.press("j")
+            await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+            await pilot.click("#q")
+            await until(pilot, lambda: app.focused is box and move_cancelled(pane),
+                        "the click put the focus back in the box")
+            table.focus()
+            await until(pilot, lambda: app.focused is table, "the results have the focus again")
+            await pilot.press("down", "down")          # post 10, the one "location" finds
+            await until(pilot, lambda: pane._selected.msg_id == 10, "post 10 is selected")
+            await pilot.press("j")                     # the move is off: it judges the shown post now
+            await until(pilot, lambda: len(calls) == 1 and "now: publish" in text_of(app, "#judge-result"),
+                        "the re-judge ran")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            await settle(app, pilot)
+            assert "now: publish" in text_of(app, "#judge-result")
+            assert "cancelled" not in text_of(app, "#judge-result") + text_of(app, "#judge-dropped")
+        finally:
+            release.set()
+
+
+async def test_the_window_getting_the_focus_back_keeps_enters_move(paths, monkeypatch):
+    """Enter on an empty table leaves the focus in the box; leaving the terminal
+    window and coming back gives the box the focus again. That isn't going back
+    to the box, so the results still take the focus when they land."""
     queries, release = gated_location(monkeypatch)
     no_typing_search(monkeypatch)
     app = TeleNotifyApp(paths, refresh_seconds=0)
@@ -568,19 +855,315 @@ async def test_results_landing_before_a_typed_letter_is_handled_keep_the_focus(p
             box = app.query_one("#q", Input)
             table = app.query_one("#results", DataTable)
             box.focus()
-            await pilot.press(*"location", "enter")    # slow; rows are shown, so Enter moves at once
-            await until(pilot, lambda: "location" in queries and app.focused is table,
-                        "the slow search started and Enter moved to the results")
-            box.focus()
+            await pilot.press(*"zzz", "enter")
+            await until(pilot, lambda: "zzz" in queries and pane._pending is None
+                        and "0 results" in text_of(app, "#count"), "the empty results show")
+            box.value = ""
+            await pilot.press(*"location", "enter")    # slow; the table is empty, so the focus stays
+            await until(pilot, lambda: "location" in queries and pane._pending is not None
+                        and pane._pending[2], "the slow search started, its move still on")
+            app.app_focus = False                      # the window loses the focus
+            await until(pilot, lambda: app.focused is None, "the focus left with the window")
+            app.app_focus = True                       # and gets it back
             await until(pilot, lambda: app.focused is box, "the box has the focus again")
-            assert pane._pending is not None and pane._pending[2]
-            rows = list(pane._rows.values())
-            box.insert_text_at_cursor("x")             # what a key press does; its Changed is only queued
-            pane._apply(pane._generation, None, rows, "")   # the worker's results land first
-            assert app.focused is box
-            release.set()                              # (settle waits for the slow thread)
+            await pilot.pause()                        # (let the Focus messages through)
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            await until(pilot, lambda: app.focused is table, "the results took the focus")
+        finally:
+            release.set()
+
+
+def two_gates(monkeypatch) -> tuple[list, threading.Event, threading.Event]:
+    """The search for "location" waits for the first event with no verdict filter
+    and for the second one with a filter; every (query, verdict) is recorded."""
+    search = search_data.search
+    queries: list = []
+    plain, filtered = threading.Event(), threading.Event()
+
+    def gated(store, query, verdict=None, *a, **k):
+        queries.append((query, verdict))
+        if query == "location":
+            (plain if verdict is None else filtered).wait(10)
+        return search(store, query, verdict, *a, **k)
+
+    monkeypatch.setattr(search_data, "search", gated)
+    return queries, plain, filtered
+
+
+@pytest.mark.parametrize("move_to_post_10", [True, False])
+async def test_a_newer_j_replaces_a_waiting_one_quietly(paths, tmp_path, monkeypatch, move_to_post_10):
+    """Enter, j (it waits), a changed verdict filter (a slow newer search; the focus
+    stays in the results), then j again: it judges at once and replaces the waiting
+    one. When the filtered search lands, no cancel note shows, and with post 10
+    (which it finds) selected, the verdict stays."""
+    calls = judge_calls(monkeypatch)
+    queries, plain, filtered = two_gates(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            table = app.query_one("#results", DataTable)
+            box.focus()
+            await pilot.press(*"location", "enter")
+            await until(pilot, lambda: app.focused is table and ("location", None) in queries,
+                        "the slow search started and Enter moved to the results")
+            await pilot.press("j")
+            await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+            app.query_one("#verdict", Select).value = "publish"
+            await until(pilot, lambda: ("location", "publish") in queries, "the filtered search started")
+            if move_to_post_10:
+                await pilot.press("down", "down")
+                await until(pilot, lambda: pane._selected.msg_id == 10, "post 10 is selected")
+            await pilot.press("j")
+            await until(pilot, lambda: len(calls) == 1 and "now: publish" in text_of(app, "#judge-result"),
+                        "the second j judged at once")
+            plain.set()
+            filtered.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the filtered results show")
             await settle(app, pilot)
-            assert app.focused is box
+            assert len(calls) == 1
+            assert "cancelled" not in text_of(app, "#judge-dropped") + text_of(app, "#judge-result")
+            if move_to_post_10:
+                assert "now: publish" in text_of(app, "#judge-result")
+            assert app.focused is table
+        finally:
+            plain.set()
+            filtered.set()
+
+
+async def dropped_by_a_click(app, pilot, queries, release, slow: str = "location"):
+    """Enter, j (it waits), a click back into the box, and the results land."""
+    pane = await open_search(app, pilot)
+    box = app.query_one("#q", Input)
+    table = app.query_one("#results", DataTable)
+    box.focus()
+    await pilot.press(*slow, "enter")
+    await until(pilot, lambda: slow in queries and app.focused is table,
+                "the slow search started and Enter moved to the results")
+    await pilot.press("j")
+    await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+    await pilot.click("#q")
+    await until(pilot, lambda: app.focused is box and move_cancelled(pane), "the click put the focus back")
+    release.set()
+    await until(pilot, lambda: pane._pending is None and "result" in text_of(app, "#count"),
+                "the Enter's results show")
+    await settle(app, pilot)
+    return pane
+
+
+def drawn(app, selector: str) -> str:
+    """The words drawn in `selector`'s region, its lines joined by spaces."""
+    from audit import svg
+    w, h = app.size
+    lines = svg.text(app.export_screenshot(), w, h).splitlines()
+    r = app.query_one(selector).region
+    assert r.height > 0, f"{selector} isn't shown"
+    return " ".join(" ".join(line[r.x:r.right].split()) for line in lines[r.y:r.bottom]).strip()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+async def test_the_cancel_note_is_drawn_whole(paths, tmp_path, monkeypatch, size):
+    """The note wraps in the detail panel instead of being cut off at its edge."""
+    judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=size) as pilot:
+        try:
+            await dropped_by_a_click(app, pilot, queries, release)
+            await until(pilot, lambda: app.query_one("#detail").region.contains_region(
+                app.query_one("#judge-dropped").region), "the note scrolled into sight")
+            assert drawn(app, "#judge-dropped") == cancel_note(JUDGE_CANCELLED_BOX, False)
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("theme, no_color", [("textual-dark", False), ("textual-light", False),
+                                             ("textual-dark", True), ("textual-light", True)])
+async def test_the_cancel_note_is_readable(paths, tmp_path, monkeypatch, theme, no_color):
+    """At least 4.5:1 in both themes and under NO_COLOR (Textual's monochrome filter),
+    measured cell by cell from the screen's own SVG, as the audit does."""
+    from audit.svg import contrast_exact, parse
+    if no_color:
+        monkeypatch.setenv("NO_COLOR", "1")
+    else:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            app.theme = theme
+            await pilot.pause()
+            assert app.no_color == no_color
+            await dropped_by_a_click(app, pilot, queries, release)
+            r = app.query_one("#judge-dropped").region
+            grid = parse(app.export_screenshot(), *app.size)
+            cells = [c for row in grid.cells[r.y:r.bottom] for c in row[r.x:r.right] if c.ch.strip()]
+            assert cells and all(c.fg and c.bg for c in cells)
+            worst = min(contrast_exact(c.fg, c.bg) for c in cells)
+            assert worst >= 4.5, f"{theme}, NO_COLOR={no_color}: {worst:.2f}:1"
+        finally:
+            release.set()
+
+
+def detail_lines(app) -> list[str]:
+    """The detail panel's lines as drawn."""
+    from audit import svg
+    w, h = app.size
+    lines = svg.text(app.export_screenshot(), w, h).splitlines()
+    r = app.query_one("#detail").region
+    return [line[r.x:r.right] for line in lines[r.y:r.bottom]]
+
+
+async def test_the_cancel_note_and_the_verdict_are_both_in_sight_at_80x24(paths, tmp_path, monkeypatch):
+    """One result lands after a dropped j: the panel isn't scrolled, and both the
+    note and the post's verdict line are drawn."""
+    judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(80, 24)) as pilot:
+        try:
+            await dropped_by_a_click(app, pilot, queries, release)
+            assert "1 result" in text_of(app, "#count")
+            detail = app.query_one("#detail")
+            assert detail.scroll_y == 0
+            shown = detail_lines(app)
+            assert any("Re-judge cancelled" in line for line in shown), shown
+            assert any("verdict: publish" in line for line in shown), shown
+        finally:
+            release.set()
+
+
+async def test_another_post_is_shown_from_its_top_at_80x24(paths, tmp_path, monkeypatch):
+    """After a dropped j, with the panel scrolled down, the next row's post is shown
+    from its top: its chat, time and verdict are in sight."""
+    judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch, "Basra")
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(80, 24)) as pilot:
+        try:
+            pane = await dropped_by_a_click(app, pilot, queries, release, "Basra")
+            assert "2 results" in text_of(app, "#count")
+            detail = app.query_one("#detail")
+            detail.scroll_end(animate=False)
+            await until(pilot, lambda: detail.scroll_y > 0, "the panel scrolled down")
+            first = pane._selected.msg_id
+            app.query_one("#results", DataTable).focus()
+            await pilot.press("down")
+            await until(pilot, lambda: pane._selected.msg_id != first, "the next post is shown")
+            await until(pilot, lambda: detail.scroll_y == 0, "the panel is back at its top")
+            shown = detail_lines(app)
+            assert any("verdict:" in line for line in shown), shown
+        finally:
+            release.set()
+
+
+def test_the_cancel_note_says_where_to_press_which_key():
+    """In the box j types a letter, so the note says to press it in the results;
+    a dropped J says J, so following the links isn't lost."""
+    assert cancel_note(JUDGE_CANCELLED_BOX, False) == (
+        "Re-judge cancelled: you went back to the search box. "
+        "Select a post in the results and press j to re-judge it.")
+    assert cancel_note(JUDGE_CANCELLED_CHANGED, True) == (
+        "Re-judge cancelled: you changed the search. "
+        "Select a post in the results and press J to re-judge it following its links.")
+
+
+def test_the_cancel_note_names_the_palette_command_with_the_letter_keys_off():
+    """With the letter keys off (#140) j and J do nothing, so the next step is the
+    palette's command, by the name the palette shows."""
+    assert cancel_note(JUDGE_CANCELLED_BOX, False, letters=False) == (
+        "Re-judge cancelled: you went back to the search box. "
+        "Select a post in the results and use ctrl+p, Search: Re-judge, to re-judge it.")
+    assert cancel_note(JUDGE_CANCELLED_CHANGED, True, letters=False) == (
+        "Re-judge cancelled: you changed the search. Select a post in the results "
+        "and use ctrl+p, Search: Re-judge + links, to re-judge it following its links.")
+
+
+@pytest.mark.parametrize("follow_links", [False, True])
+async def test_a_rejudge_queued_from_the_palette_is_dropped_with_the_palettes_words(
+        paths, tmp_path, monkeypatch, follow_links):
+    """Letter keys off from the start: the re-judge is queued from the palette, and
+    the note that drops it names that palette command, which exists under that name."""
+    from telenotify_tui import prefs
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    paths = fake_binary(paths, tmp_path)
+    prefs.save(paths.config, prefs.Prefs(letter_keys=False))
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            assert not app.letter_keys
+            pane, box, _table = await enter_on_slow_location(app, pilot, queries)
+            title = "Search: Re-judge + links" if follow_links else "Search: Re-judge"
+            command = next(c for c in app.get_system_commands(app.screen) if c.title == title)
+            await command.callback()
+            await until(pilot, lambda: pane._deferred_judge is follow_links, "the re-judge waits for the results")
+            await pilot.click("#q")
+            await until(pilot, lambda: app.focused is box and move_cancelled(pane), "the click put the focus back")
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            await settle(app, pilot)
+            assert calls == []
+            shown = text_of(app, "#judge-dropped")
+            assert shown == cancel_note(JUDGE_CANCELLED_BOX, follow_links, letters=False)
+            assert f"use ctrl+p, {title}, to" in shown and "press" not in shown
+        finally:
+            release.set()
+
+
+async def test_a_shown_cancel_note_follows_the_letter_keys_switch(paths, tmp_path, monkeypatch):
+    """The switch flipped while the note shows, with no post selected (an empty table)
+    and with one: the note stays and names the keys as they are now, as #137's
+    other notes do, also when it is said again over the results that land."""
+    calls = judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            box.focus()
+            await pilot.press(*"zzz", "enter")
+            await until(pilot, lambda: "zzz" in queries and pane._pending is None
+                        and "0 results" in text_of(app, "#count"), "the empty results show")
+            box.value = ""
+            await pilot.press(*"location", "enter")    # slow; the table is empty, so the focus stays
+            await until(pilot, lambda: "location" in queries and pane._pending is not None
+                        and pane._pending[2], "the slow search started, its move still on")
+            pane.action_rejudge(False)                 # what ctrl+p, Search: Re-judge does here
+            assert pane._deferred_judge is False
+            await pilot.press("x")                     # typing drops it
+            await until(pilot, lambda: pane._deferred_judge is None, "the typing dropped the re-judge")
+            assert pane._selected is None
+            on = cancel_note(JUDGE_CANCELLED_CHANGED, False)
+            off = cancel_note(JUDGE_CANCELLED_CHANGED, False, letters=False)
+            assert text_of(app, "#judge-dropped") == on
+            app.set_letter_keys(False)
+            await pilot.pause()
+            assert app.query_one("#judge-dropped").display
+            assert text_of(app, "#judge-dropped") == off
+            release.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the Enter's results show")
+            await settle(app, pilot)
+            assert pane._selected is not None and text_of(app, "#judge-dropped") == off
+            app.set_letter_keys(True)
+            await pilot.pause()
+            assert text_of(app, "#judge-dropped") == on
+            assert calls == []
         finally:
             release.set()
 

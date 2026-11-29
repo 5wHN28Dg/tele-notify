@@ -155,6 +155,124 @@ The bot reads `config.json` (the old Python bot read the same file):
 
 The Nim version adds optional keys, such as `publish_when_unsure`, `max_experience_years`, `data_dir`, `dry_run`, `alerts`, `notify_bot_token`, `bot_control` and `forward_fallback` (`"link"` or `"summary"`: what goes to your channel when a chat doesn't allow forwarding). They are listed in the [rewrite guide](docs/rewrite-guide.md#5-changing-the-filter-without-breaking-it). My own keywords are in [`example_keywords.txt`](example_keywords.txt).
 
+## Log out of Telegram
+
+`telenotify` has no log-out command. You end its session from Telegram itself:
+
+1. Stop the bot first. Otherwise systemd keeps restarting it, and it keeps telling you it was logged out:
+
+   ```bash
+   systemctl --user stop tele-notify
+   ```
+
+2. In a Telegram app, open Settings → Devices (in some apps: Settings → Privacy and Security → Active sessions). Find the session with the device name `tele-notify` and end it ("Terminate session").
+
+That logs the bot out on Telegram's side. If the bot is still running then, it notices, records an alert for the terminal screen, and sends it through your notification bot if you set one up (`notify_bot_token`): "Logged out of Telegram. To log in again: …".
+
+The login itself is stored on your machine, in TDLib's folder `~/.local/share/tele-notify/tdlib` (or `tdlib` under your `data_dir`), next to `tdlib-files`, where TDLib keeps the files it downloaded (pictures it read). Deleting these two folders removes the login from this machine, but **does not end the session on Telegram**: it stays in Devices until you end it there. So do both: end the session in Telegram, then delete the folders if you don't want to log in again:
+
+```bash
+rm -r ~/.local/share/tele-notify/tdlib ~/.local/share/tele-notify/tdlib-files
+```
+
+To log in again later: `telenotify login`, then `systemctl --user start tele-notify`.
+
+## Uninstall
+
+Nothing here needs sudo, except removing kittygram. Every command runs as the user the bot runs as (on a server, the bot's account). The paths are the defaults; if you set `data_dir` in config.json, your state and login are there instead of `~/.local/share/tele-notify`.
+
+**1. Stop the bot and turn off its services:**
+
+```bash
+systemctl --user disable --now tele-notify
+systemctl --user disable --now tele-notify-update.timer   # on a server only: the nightly self-update
+```
+
+`deploy/install.sh` doesn't install the self-update timer, so on a laptop the second line only says the unit doesn't exist.
+
+If you made a `tele-notify-dryrun` service yourself (the terminal screen starts and stops it for the dry run, but no script installs it), disable it the same way.
+
+**2. Remove the programs and services.** These hold nothing of yours; they are what `deploy/install.sh` (laptop) or `deploy/push-to-server.sh` and the nightly self-update (server) put in place:
+
+| Path | What it is | Made by |
+|---|---|---|
+| `~/.local/bin/telenotify` | the bot | both |
+| `~/.local/bin/telenotify-tui` | the terminal screen (a link into `~/.local/lib/tele-notify`) | both |
+| `~/.local/lib/tele-notify/` | TDLib (`libtdjson.so`), the screen's Python (`tui-venv`); on a server also the self-update script, the installed `version`, the previous version's copies (`*.prev`, `tui-venv.build-*`) and a lock file | both |
+| `~/.local/bin/telenotify.prev` | the previous bot, kept for a rollback | server |
+| `~/.config/systemd/user/tele-notify.service` | the bot's service | both |
+| `~/.config/systemd/user/tele-notify.service.prev` | the previous service, kept for a rollback | server |
+| `~/.config/systemd/user/tele-notify-update.service`, `tele-notify-update.timer` | the nightly self-update | server |
+
+```bash
+rm -f ~/.local/bin/telenotify ~/.local/bin/telenotify-tui ~/.local/bin/telenotify.prev
+rm -rf ~/.local/lib/tele-notify
+rm -f ~/.config/systemd/user/tele-notify.service ~/.config/systemd/user/tele-notify.service.prev \
+      ~/.config/systemd/user/tele-notify-update.service ~/.config/systemd/user/tele-notify-update.timer
+systemctl --user daemon-reload
+```
+
+If you added your own settings to the service in `~/.config/systemd/user/tele-notify.service.d/`, remove that folder too.
+
+**3. Remove your data.** These are yours. Keep any of them if you may come back (a new install never overwrites them):
+
+| Path | What it holds |
+|---|---|
+| `~/.config/tele-notify/config.json` | your settings: keywords, chats, **your Telegram API keys**. Its backups `config.json.bak-*` (one per save in the screen's Settings) and the screen's own `screen.json` are beside it |
+| `~/.local/share/tele-notify/state.sqlite3` (and `state-dryrun.sqlite3` for the dry run, `*.bak-*` copies kept before an upgrade) | every post the bot judged and why, the review queue, alerts, your chats' names, the numbers |
+| `~/.local/share/tele-notify/tdlib/`, `tdlib-files/` | the Telegram login and TDLib's cache (see [Log out](#log-out-of-telegram): end the session in Telegram as well) |
+| `~/.local/share/tele-notify-corpus/review-labels.jsonl` | your review choices, saved by the screen as test labels (made only if you reviewed in the screen; `$TELENOTIFY_LABELS` if you set it) |
+
+```bash
+rm -rf ~/.config/tele-notify                  # settings and API keys
+rm -rf ~/.local/share/tele-notify             # state and the Telegram login
+rm -rf ~/.local/share/tele-notify-corpus      # review labels (check first: it may hold your own test posts too)
+```
+
+**4. The rest:**
+
+- The checkout you installed from (with `lib/libtdjson.so` and the built `telenotify` in it): delete its folder.
+- If you ran `loginctl enable-linger` only for the bot (so it runs while you're logged out), `loginctl disable-linger` turns that off.
+- On a server with a dedicated account for the bot, removing that account removes everything above at once.
+
+**kittygram** (only if you ran `deploy/install-kittygram.sh`, on a server, as root):
+
+```bash
+sudo systemctl disable --now kittygram
+sudo rm /etc/systemd/system/kittygram.service /usr/local/libexec/kittygram-start
+sudo systemctl daemon-reload
+sudo userdel -r kittygram        # its account and /opt/kittygram, where everything else of it is
+```
+
+Then remove `"instagram_frontend"` from config.json if you keep the bot. The script also installed packages from apt: the cache (`valkey-server`, or `redis-server`), and build tools and libraries (`build-essential`, `lua5.1`, `git`, `git-lfs` and others listed in the script). Remove them with `apt-get remove` only if nothing else on the server uses them.
+
+## Accessibility
+
+The terminal screen (`telenotify-tui`) is built to work without a mouse and without colour, but it has not been checked with a screen reader. What it supports today:
+
+- **Keyboard and mouse:** every tab and action works with either. The footer and the keys panel show the keys.
+- **Letter keys can be turned off** (Settings → Screen): single-letter shortcuts stop acting, and every action stays in the command palette (`ctrl+p`). See [`tui/README.md`](tui/README.md).
+- **Two themes**, `textual-dark` and `textual-light` (`ctrl+p`), whose text colours are checked for contrast. The theme isn't remembered between runs yet.
+- **`NO_COLOR`:** with `NO_COLOR=1` set the screen draws in grey only, and its warnings and states stay readable; chart series also differ by fill, not only by colour.
+- **Motion:** nothing flashes or blinks. Textual's own animations turn off with `TEXTUAL_ANIMATIONS=none`, but the screen doesn't follow your desktop's reduced-motion setting yet, and the Dashboard's auto-refresh can't be paused.
+- **Arabic and other right-to-left text** is put in reading order, with three display modes for different terminals (`full`, `words`, `off`).
+- **Double taps and held keys** can't decide the next review post or confirm a dialog by accident.
+
+What isn't checked or doesn't work yet:
+
+- **Screen readers:** the screen has not been tried with Orca. The command line (`telenotify review`, `telenotify stats`, `systemctl --user status tele-notify`) covers some tasks without the screen, not all of them.
+- The known gaps are the issues labelled [`ux`](https://github.com/5wHN28Dg/tele-notify/issues?q=is%3Aissue+label%3Aux), and the [UX profile](docs/ux-profile.md) lists who and what the screen is checked for. If something stops you from using it, please [report it](#report-a-problem).
+
+## Report a problem
+
+Open an issue: [github.com/5wHN28Dg/tele-notify/issues](https://github.com/5wHN28Dg/tele-notify/issues/new). Please include:
+
+- **The version.** `telenotify` has no `--version` option yet. On a server (installed by `deploy/push-to-server.sh` or the self-update): `cat ~/.local/lib/tele-notify/version`. On a laptop installed with `deploy/install.sh`: `git -C path/to/your/checkout describe --tags --always`.
+- **What you did, what you expected, and what happened.** For the terminal screen, your terminal and its size.
+- **The bot's log** around the time it happened: `journalctl --user -u tele-notify --since "1 hour ago"` (the nightly self-update's: `journalctl --user -u tele-notify-update`). Read it first and remove chat names or post texts you don't want public.
+
+**Never paste** your `config.json` (it holds your Telegram API keys and your notification bot's token, `notify_bot_token`), any token or password, or anything from `~/.local/share/tele-notify/` (the `tdlib` folder is your Telegram login; the state file holds your chats and posts). If a setting matters, copy just that key, without the keys and tokens.
+
 ## More
 
 - [Wiki](https://github.com/5wHN28Dg/tele-notify/wiki): FAQ, Android, the new filter, supported job boards
