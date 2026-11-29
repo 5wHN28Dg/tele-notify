@@ -751,11 +751,11 @@ class DashboardPane(Vertical):
             self._read_again = True
 
     def _live(self) -> bool:
-        """Mounted and not being taken down. Quitting (or removing this pane) takes its
-        widgets away first and stops its workers only after them; a read that ends in
-        between must not touch the widgets already gone (#143). `is_mounted` stays true
-        all that time, so it can't tell."""
-        return self.is_mounted and not (self._closing or self._pruning)
+        """Mounted and still running. Defensive (#143): removing this pane takes its widgets
+        away before it stops its workers, and so does the test harness's shutdown, while
+        `is_mounted` stays true. A read that ends in between must not touch the widgets
+        already gone. A real quit stops the workers first, so it never hits this."""
+        return self.is_mounted and self.is_running
 
     @work(exclusive=True, group="dash-state")
     async def _load_state(self) -> None:

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from conftest import UNCLEAR, until
+from textual import events
 from textual.widgets import Button, DataTable, OptionList, Static
 
 from telenotify_tui import bot
@@ -1256,7 +1257,6 @@ async def test_the_undo_wait_warning_survives_a_reload(paths, state, now, monkey
         await until(pilot, lambda: pane._history_mode and pane._hist_row_id is not None, "History's first row")
         # u made 0.1 s after #50 came under the cursor, however late it is handled (#151: a pilot
         # press is timed when it's handled, which a busy machine pushed past the delay)
-        from textual import events
         u = events.Key("u", "u")
         u.time = pane._hist_shown_at + 0.1
         app.post_message(u)

@@ -13,6 +13,7 @@ from textual import events
 from textual.containers import Vertical
 from textual.geometry import Region
 from textual.widgets import DataTable, OptionList, Select, Static, TabbedContent
+from textual.worker import WorkerState
 
 from telenotify_tui import bot
 from telenotify_tui.app import TeleNotifyApp
@@ -352,10 +353,11 @@ async def test_locked_state_file_arrow_keys_dont_crash_and_it_recovers(paths, st
 
 
 async def test_reads_that_end_while_the_dashboard_closes_touch_nothing(paths, monkeypatch):
-    """#143: quitting takes the pane's widgets away first and stops its workers only after
-    them. A state read and a service check that end in between used to reach for #status,
-    already gone (NoMatches, a crash on the way out). Both are held until that moment, so
-    no clock decides where they end."""
+    """#143 (a defensive guard): removing the pane takes its widgets away first and stops its
+    workers only after them (the test harness's shutdown does the same; a real quit stops
+    the workers first). A state read and a service check that ended in between reached for
+    #status, already gone (NoMatches). Both are held until that moment, so no clock decides
+    where they end."""
     from telenotify_tui.screens import dashboard as dash
 
     app = TeleNotifyApp(paths, refresh_seconds=0)
@@ -400,6 +402,7 @@ async def test_reads_that_end_while_the_dashboard_closes_touch_nothing(paths, mo
         assert seen == [True]                                  # they ended in that gap
         assert all(w.is_finished for w in held)
         assert [w.error for w in held] == [None, None]         # and touched nothing that was gone
+        assert all(w.state is WorkerState.SUCCESS for w in held), [w.state for w in held]   # not cancelled
         assert app.is_running and app._exception is None
 
 
