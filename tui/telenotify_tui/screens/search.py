@@ -24,7 +24,7 @@ from datetime import datetime
 from typing import ClassVar
 
 from rich.text import Text
-from textual import on, work
+from textual import events, on, work
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -40,6 +40,8 @@ from ..store import BUSY, Judged, is_busy, unreadable_note
 from . import search_data
 
 DEBOUNCE_SECONDS = 0.35
+JUDGE_CANCELLED_CHANGED = "Re-judge cancelled: you changed the search."
+JUDGE_CANCELLED_BOX = "Re-judge cancelled: you went back to the search box."
 LOCK_WAIT_SECONDS = 10      # how long a search waits for the bot's lock in all,
 LOCK_STEP_SECONDS = 0.25    # in steps this long, checking whether it was replaced
 CHATS_LOADING = "loading chats…"
@@ -165,6 +167,7 @@ class SearchPane(Vertical):
         self._generation = 0     # the newest search started; older results are dropped
         self._pending: tuple | None = None   # (filters, with chats, after Enter) of the search still reading
         self._deferred_judge: bool | None = None   # j / J pressed while Enter's search ran
+        self._judge_dropped = ""   # why that j / J was dropped, shown until the next results are in
         self._chats_waiting: list[tuple[int, str]] | None = None   # read while the chat drop-down was open
         self._chats_shown = False   # the drop-down still says "loading chats…"
 
@@ -353,6 +356,13 @@ class SearchPane(Vertical):
         # the new rows, otherwise the cursor keeps its position.
         moved = focus_results and self.app.focused is table
         self._fill(rows, cursor=table.cursor_row if moved else None)
+        if not focus_results:
+            # a j / J waits only for the search it was pressed for: other filters, or a
+            # query typed since, no longer carry Enter's move and so drop it (#155)
+            self._drop_deferred_judge(JUDGE_CANCELLED_CHANGED)
+        if self._judge_dropped:   # filling cleared the note: say it once more, over these results
+            self.query_one("#judge-result", Static).update(Text(self._judge_dropped, style="yellow"))
+            self._judge_dropped = ""
         count = self.query_one("#count", Static)
         if note:
             self.query_one("#search-detail-head", Static).update(Text(note, style="bold"))
@@ -402,12 +412,28 @@ class SearchPane(Vertical):
         else:
             self._show_detail(None)
 
+    def _cancel_move(self, why: str) -> None:
+        """You are back in the box after Enter: the results of that Enter (still
+        reading) must not take the focus (#149, #156), nor re-judge a post (#155)."""
+        if self._pending is not None and self._pending[2]:
+            self._pending = (*self._pending[:2], False)
+        self._drop_deferred_judge(why)
+
+    def _drop_deferred_judge(self, why: str) -> None:
+        """A j / J waiting for Enter's results applies only to that search: drop it, and say so."""
+        if self._deferred_judge is None:
+            return
+        self._deferred_judge = None
+        self._judge_dropped = why
+        self.query_one("#judge-result", Static).update(Text(why, style="yellow"))
+
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        if event.widget is self.query_one("#q", Input):
+            self._cancel_move(JUDGE_CANCELLED_BOX)   # by a click or shift+tab, without typing (#156)
+
     @on(Input.Changed, "#q")
     def _typed(self) -> None:
-        if self._pending is not None and self._pending[2]:
-            # typing again after Enter: you are back in the box, so the results
-            # of that Enter (still reading) must not take the focus (#149)
-            self._pending = (*self._pending[:2], False)
+        self._cancel_move(JUDGE_CANCELLED_CHANGED)   # typing again after Enter (#149)
         if self._debounce is not None:
             self._debounce.stop()
         self._debounce = self.set_timer(DEBOUNCE_SECONDS, self.run_search)
