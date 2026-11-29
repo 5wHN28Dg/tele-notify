@@ -384,6 +384,86 @@ async def test_a_newer_search_wins_over_a_slower_older_one(paths, monkeypatch):
             release.set()                              # never leave the slow thread waiting at teardown
 
 
+def gated_location(monkeypatch) -> tuple[list[str], threading.Event]:
+    """Make the search for "location" wait for the returned event, so it is surely
+    still running while the test acts; record every query searched."""
+    search = search_data.search
+    queries: list[str] = []
+    release = threading.Event()
+
+    def slow_for_location(store, query, *a, **k):
+        queries.append(query)
+        if query == "location":
+            release.wait(10)
+        return search(store, query, *a, **k)
+
+    monkeypatch.setattr(search_data, "search", slow_for_location)
+    return queries, release
+
+
+async def test_typing_after_a_replaced_enter_keeps_the_focus_in_the_box(paths, monkeypatch):
+    """Enter on a slow query, back to the box, type again and pause: the typing
+    search must not inherit the older Enter's move to the results (#149)."""
+    queries, release = gated_location(monkeypatch)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            table = app.query_one("#results", DataTable)
+            box.focus()
+            await pilot.press(*"location", "enter")    # slow; rows are shown, so Enter moves at once
+            await until(pilot, lambda: "location" in queries and app.focused is table,
+                        "the slow search started and Enter moved to the results")
+            box.value = ""
+            box.focus()
+            await until(pilot, lambda: app.focused is box, "the box has the focus again")
+            await pilot.press(*"Iraq")                 # no Enter: the typing debounce searches
+            await until(pilot, lambda: "Iraq" in queries and pane._pending is None
+                        and "2 results" in text_of(app, "#count"),
+                        "the typing search ran and its results show")
+            assert app.focused is box
+            await pilot.press("x")
+            await until(pilot, lambda: box.value == "Iraqx", "the next letter reached the box")
+            assert app.focused is box
+        finally:
+            release.set()                              # never leave the slow thread waiting at teardown
+
+
+async def test_an_enter_during_a_slow_search_still_moves_to_the_results(paths, monkeypatch):
+    """With an empty table, Enter on a slow query, then Enter on another while it
+    runs: the newer Enter's results arrive and the focus moves to them."""
+    queries, release = gated_location(monkeypatch)
+    # Only Enter searches here (see test_a_newer_search_wins_over_a_slower_older_one).
+    from telenotify_tui.screens import search as search_mod
+    monkeypatch.setattr(search_mod, "DEBOUNCE_SECONDS", 3600)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            table = app.query_one("#results", DataTable)
+            box.focus()
+            await pilot.press(*"zzz", "enter")
+            await until(pilot, lambda: "zzz" in queries and pane._pending is None
+                        and "0 results" in text_of(app, "#count"), "the empty results show")
+            assert app.focused is box
+            box.value = "location"
+            await pilot.press("enter")                 # slow; the table is empty, so the focus stays
+            await until(pilot, lambda: "location" in queries, "the slow search started")
+            assert app.focused is box
+            box.value = "Iraq"
+            await pilot.press("enter")                 # while the slow one runs
+            await until(pilot, lambda: pane._pending is None and "2 results" in text_of(app, "#count"),
+                        "the newer results show")
+            assert app.focused is table and row_ids(app) == [5, 6]
+            release.set()
+            await settle(app, pilot)
+            assert app.focused is table and row_ids(app) == [5, 6]
+        finally:
+            release.set()
+
+
 async def test_searching_note_is_readable(paths, monkeypatch):
     """The loading note keeps #count's own muted colour: dim on top of it fails contrast (A1)."""
     slow_queries(monkeypatch)

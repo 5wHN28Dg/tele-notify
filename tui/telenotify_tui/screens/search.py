@@ -264,14 +264,15 @@ class SearchPane(Vertical):
         first). The state file is read in a thread: on a big file a query takes
         seconds, and the screen must keep answering meanwhile (issue #56). A
         newer search replaces one still running; its results are dropped, but
-        what it still had to do (the chat list, Enter's move to the results)
-        carries over to the newer one."""
+        the chat list it still had to load carries over to the newer one.
+        Enter's move to the results does not: only a newer Enter moves there,
+        so a search started by typing or a filter never takes the focus from
+        where you are now (issue #149)."""
         if self._debounce is not None:
             self._debounce.stop()
             self._debounce = None
         if self._pending is not None:
             chats = chats or self._pending[1]
-            focus_results = focus_results or self._pending[2]
         self._generation += 1
         filters = self._filters()
         self._pending = (filters, chats, focus_results)
