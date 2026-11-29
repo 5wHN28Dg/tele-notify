@@ -57,6 +57,9 @@ var notifyPaceMs* = 1000
 type
   Notifier* = proc (text: string): Future[string] {.closure, gcsafe.}
     ## Send `text` to you; "" when sent, else why not (without the token).
+  Sender* = proc (text, markup: string): Future[string] {.closure, gcsafe.}
+    ## A `Notifier` that can add buttons: `markup` is the Bot API's
+    ## `reply_markup` as JSON ("" = none) (#160).
   ChatId* = proc (): Future[int64] {.closure, gcsafe.}
     ## Your own user id: the chat with your bot.
   LogProc* = proc (line: string) {.closure, gcsafe.}
@@ -77,7 +80,7 @@ proc clip*(text: string, maxUnits = maxText): string =
     result.add r
   result.add "…"
 
-proc hide(s, token: string): string =
+proc hide*(s, token: string): string =
   if token == "": s else: s.replace(token, "<token>")
 
 proc validToken*(token: string): bool =
@@ -91,7 +94,7 @@ proc validToken*(token: string): bool =
     if c notin IdentChars + {'-'}: return false
   true
 
-proc reason(r: Fetched): string =
+proc reason*(r: Fetched): string =
   ## Why a send failed: the status and Telegram's own description.
   result = if r.status != 0: "HTTP " & $r.status else: r.error
   try:
@@ -100,7 +103,7 @@ proc reason(r: Fetched): string =
   except CatchableError: discard
   if result == "": result = "unknown error"
 
-proc retryAfterMs(r: Fetched, cap: int): int =
+proc retryAfterMs*(r: Fetched, cap: int): int =
   ## How long Telegram asks to wait after a 429 (`parameters.retry_after`,
   ## seconds), at most `cap`.
   result = 1000
@@ -115,17 +118,18 @@ proc cantReach(r: Fetched): bool =
   ## blocked it (403), or you never pressed Start (often 400 "chat not found").
   r.status in [401, 403] or (r.status == 400 and "chat not found" in reason(r).toLowerAscii)
 
-proc botNotifier*(token: string, chatId: ChatId, fetcher: Fetcher, st: State = nil,
-                  retryCapMs = maxRetryAfterMs, transientWaitMs = transientRetryMs): Notifier =
-  ## Sends through the Bot API. Your user id is asked once, after that it's
-  ## kept. `st`: where a bot that can't reach you is recorded as an alert
-  ## (nil: nowhere). Never raises.
+proc botSender*(token: string, chatId: ChatId, fetcher: Fetcher, st: State = nil,
+                retryCapMs = maxRetryAfterMs, transientWaitMs = transientRetryMs): Sender =
+  ## Sends through the Bot API, with buttons when `markup` isn't "". Your
+  ## user id is asked once, after that it's kept. `st`: where a bot that
+  ## can't reach you is recorded as an alert (nil: nowhere). Never raises.
   var chat = 0'i64
-  result = proc (text: string): Future[string] {.async, closure, gcsafe.} =
+  result = proc (text, markup: string): Future[string] {.async, closure, gcsafe.} =
     try:
       if chat == 0: chat = await chatId()
-      let url = "https://api.telegram.org/bot" & token & "/sendMessage?" &
-        encodeQuery({"chat_id": $chat, "text": clip(text), "disable_web_page_preview": "true"})
+      var params = @{"chat_id": $chat, "text": clip(text), "disable_web_page_preview": "true"}
+      if markup != "": params.add ("reply_markup", markup)
+      let url = "https://api.telegram.org/bot" & token & "/sendMessage?" & encodeQuery(params)
       var r = await fetcher(url)
       if r.status == 429:
         await sleepAsync(retryAfterMs(r, retryCapMs))
@@ -153,22 +157,37 @@ proc botNotifier*(token: string, chatId: ChatId, fetcher: Fetcher, st: State = n
     except CatchableError as e:
       return hide(e.msg.splitLines()[0], token)
 
+proc textOnly*(send: Sender): Notifier =
+  ## `send` without buttons.
+  result = proc (text: string): Future[string] {.closure, gcsafe.} = send(text, "")
+
+proc botNotifier*(token: string, chatId: ChatId, fetcher: Fetcher, st: State = nil,
+                  retryCapMs = maxRetryAfterMs, transientWaitMs = transientRetryMs): Notifier =
+  ## `botSender` without buttons.
+  textOnly(botSender(token, chatId, fetcher, st, retryCapMs, transientWaitMs))
+
 proc botFetcher*(allowPrivate = false): Fetcher =
   ## Downloads with the 5 s time limit. (A slow name lookup can't be cut
   ## short: see fetch.nim.)
   result = proc (url: string): Future[Fetched] {.closure, gcsafe.} =
     fetch(url, timeoutMs = sendTimeoutMs, allowPrivate = allowPrivate, keepAddressMs = keepBotAddressMs)
 
-proc notifierFor*(token: string, chatId: ChatId, fetcher: Fetcher, log: LogProc,
-                  st: State = nil): Notifier =
-  ## The notifier for `notify_bot_token`, or nil: no token, or one that
+proc senderFor*(token: string, chatId: ChatId, fetcher: Fetcher, log: LogProc,
+                st: State = nil): Sender =
+  ## The sender for `notify_bot_token`, or nil: no token, or one that
   ## can't be a bot token (said once, without the token).
   if token == "": return nil
   if not token.validToken:
     log "⚠️  notify_bot_token in config.json doesn't look like a bot token " &
         "(digits, a colon, then letters, as @BotFather gives it): notifications are off"
     return nil
-  botNotifier(token, chatId, fetcher, st)
+  botSender(token, chatId, fetcher, st)
+
+proc notifierFor*(token: string, chatId: ChatId, fetcher: Fetcher, log: LogProc,
+                  st: State = nil): Notifier =
+  ## `senderFor` without buttons, or nil.
+  let send = senderFor(token, chatId, fetcher, log, st)
+  if send == nil: nil else: textOnly(send)
 
 proc storedChatId*(st: State, lookup: ChatId, timeoutMs = sendTimeoutMs): ChatId =
   ## Your user id from Telegram (`lookup`, TDLib's getMe), kept in the state
@@ -207,17 +226,21 @@ type
     ## Messages waiting to be sent, oldest first, at most `cap`; one loop
     ## sends them. A full queue drops its oldest message.
     send: Notifier
+    sendMarked: Sender   # for a message with buttons (#160); nil: sent without them
     log: LogProc
     cap: int
-    pending: Deque[Later]
+    pending: Deque[(Later, string)]   # each with its buttons' markup ("" = none)
     sending: bool
     dropped: bool        # already said so, until the queue empties
     gapMs: int           # the least time between two sends
     lastSend: MonoTime   # when the last send started (not the wall clock: it can be set back)
 
-proc newNotifyQueue*(send: Notifier, log: LogProc, cap = 50, gapMs = -1): NotifyQueue =
+proc newNotifyQueue*(send: Notifier, log: LogProc, cap = 50, gapMs = -1,
+                     sendMarked: Sender = nil): NotifyQueue =
   ## `gapMs`: the least time between two sends; -1: `notifyPaceMs`.
-  NotifyQueue(send: send, log: log, cap: max(cap, 1), pending: initDeque[Later](),
+  ## `sendMarked`: how a message with buttons is sent (nil: without them).
+  NotifyQueue(send: send, sendMarked: sendMarked, log: log, cap: max(cap, 1),
+              pending: initDeque[(Later, string)](),
               gapMs: (if gapMs < 0: notifyPaceMs else: gapMs))
 
 proc idle*(q: NotifyQueue): bool =
@@ -228,33 +251,36 @@ proc drain(q: NotifyQueue) {.async.} =
   q.sending = true
   try:
     while q.pending.len > 0:
-      let later = q.pending.popFirst
+      let (later, markup) = q.pending.popFirst
       var err = ""
       try:
         let text = await later()
         let wait = q.gapMs - (getMonoTime() - q.lastSend).inMilliseconds.int
         if wait > 0: await sleepAsync(min(wait, q.gapMs))
         q.lastSend = getMonoTime()
-        err = await q.send(text)
+        err = await (if markup != "" and q.sendMarked != nil: q.sendMarked(text, markup)
+                     else: q.send(text))
       except CatchableError as e: err = e.msg.splitLines()[0]
       if err != "": q.log "   (could not notify you through your bot: " & err & ")"
   finally:
     q.sending = false
     q.dropped = false
 
-proc pushLater*(q: NotifyQueue, later: Later) =
+proc pushLater*(q: NotifyQueue, later: Later, markup = "") =
   ## Queue a message written when its turn comes, and return at once.
+  ## `markup`: its buttons (`Sender`), "" for none.
   if q.pending.len >= q.cap:
     discard q.pending.popFirst
     if not q.dropped:
       q.dropped = true
       q.log "   (notifications are piling up: the oldest ones are being dropped)"
-  q.pending.addLast later
+  q.pending.addLast (later, markup)
   if not q.sending: asyncCheck q.drain()
 
-proc push*(q: NotifyQueue, text: string) =
-  ## Queue `text` and return at once.
-  q.pushLater proc (): Future[string] {.async, closure, gcsafe.} = return text
+proc push*(q: NotifyQueue, text: string, markup = "") =
+  ## Queue `text` (with buttons: `markup`) and return at once.
+  let later: Later = proc (): Future[string] {.async, closure, gcsafe.} = return text
+  q.pushLater(later, markup)
 
 proc pushFirst*(q: NotifyQueue, text: string) =
   ## Queue `text` before everything waiting (the log-out alert), and return
@@ -264,7 +290,8 @@ proc pushFirst*(q: NotifyQueue, text: string) =
     if not q.dropped:
       q.dropped = true
       q.log "   (notifications are piling up: the oldest ones are being dropped)"
-  q.pending.addFirst proc (): Future[string] {.async, closure, gcsafe.} = return text
+  let later: Later = proc (): Future[string] {.async, closure, gcsafe.} = return text
+  q.pending.addFirst (later, "")
   if not q.sending: asyncCheck q.drain()
 
 proc flush*(q: NotifyQueue, timeoutMs = 10_000) {.async.} =

@@ -193,6 +193,8 @@ scripts, from the start state named in brackets, with each key, click and arrow 
 | See whether the bot is fine | owner | daily | service state, connection, dry run or real, pending reviews and alerts read on the Dashboard | 0 actions (screen just opened); first useful screen within 2 s warm on the 1M-post state file |
 | Start, stop or restart the bot | owner | weekly | the service is in the asked state, and the screen says so | M 2 (Dashboard open); K 3 to 5 (`s` opens the Service menu, 0 to 2 arrows to Start, Stop or Restart, `enter`, then `y`; #83). Amended 2026-11-22: the owner picked the one-key menu (option C) over capital keys, in their words "I choose C for 137" |
 | Review an unsure post (sends to the public channel) | owner | daily | the post is sent, discarded or kept, labelled, with undo offered | K/M 1 per post (Review open, post read); from Dashboard +1 |
+| Review an unsure post from the notification bot (#160) | owner | daily | the post is sent, discarded or kept, labelled, with Undo on the message while the window is open | 1 tap per post (the message open); Undo 1 tap |
+| See whether the bot is fine from the phone (#160) | owner | daily | running and connected, dry run or real, version, pending reviews and the last alert in one reply | `/status`: 1 command (or 2 taps from the bot's menu) |
 | Undo a review decision | owner | weekly | any decision the bot hasn't acted on is back in the queue, its label removed | K/M 1 for the last one; K/M 3 for an older one from History (today only the last of this run, #76) |
 | Find why a post got its verdict | owner | weekly | the post's verdict and reasons are on screen | K: `3` + the words + 1; M: 1 + the words + 1 (Dashboard open) |
 | Read the numbers for a period | owner | weekly | the period's counts and chart are on screen | K: `p` + arrows + enter, at most 6; M 2 (Dashboard open) |
@@ -345,7 +347,10 @@ The platform's: Textual's widgets, its `textual-dark` and `textual-light` themes
 | T9 | no children use it |
 | L1, L6, and L4's UI-locale part, for the screen and the command line | they are English only (L4's search part applies: Arabic letter forms and diacritics). Not for messages: see below |
 | D7 | no updater of its own (`deploy/install.sh` is run by hand) |
-| MSG4's command menu | it acts as a user account, not a bot; its controls live in the screen (MSG4 says so) |
+
+MSG4's command menu applies to the notification bot since #160 (`/status`, `/stats`, `/help`, set with `setMyCommands`
+for the owner's chat only); for the user account it is still N/A (it has no command menu; its controls live in the
+screen, as MSG4 says).
 
 Not N/A, so they apply: L1 and L6 for messages, since the summary posted in the channel when forwarding is blocked
 (#80, `"forward_fallback": "summary"`) is in Arabic (labels and phrases; values as written), so a fluent speaker's
@@ -404,7 +409,7 @@ that touches it.
 | 10 | Guard users' privacy "with utmost care" and follow the Security Guidelines | API Terms 1.1 | the session and state are kept in `~/.local/share/tele-notify` (mode 700); others' messages are stored, and their text is cleared after `keep_text_days`. The guidelines weren't read yet | |
 | 11 | Republishing only from public sources, or with the admins' agreement | this policy, T13 | not checked today (#68) | **yes, for the summary of blocked posts from public channels only (#80, #142)** (owner, 2026-11-22, #135: "Yes, public channels only", with the option text "I accept it for public sources; I'll mark lines 7, 8, 11 and 12 yes for that case."; and "Public only; private to review (Recommended)", with the option text "Summaries only for public sources. A blocked post from a private or members-only chat goes to your review queue; you decide by hand. No waiver needed.") |
 | 12 | Iraq's and your local rules on republishing job adverts and storing others' messages (phone numbers in posts) | local law | owner question | **yes, for the summary of blocked posts from public channels only (#80, #142)** (owner, 2026-11-22, #135: "Yes, public channels only", with the option text "I accept it for public sources; I'll mark lines 7, 8, 11 and 12 yes for that case."; and "Public only; private to review (Recommended)", with the option text "Summaries only for public sources. A blocked post from a private or members-only chat goes to your review queue; you decide by hand. No waiver needed.") |
-| 13 | A bot "must not harass or spam users with unsolicited messages"; it "must be bound by a privacy policy that is easily accessible to their users"; no collecting or storing data "beyond what is essential" | [Bot Developer Terms](https://telegram.org/tos/bot-developers) 5.2(b), 4, 4.3 (agent read 2026-11-21; the page has no revision date) | with `notify_bot_token` (#122) your own bot sends only to you, its owner, after you press Start: no other users, no commands, no group or channel. tele-notify keeps only your own user id and two flags for this (`notify_chat_id`, `notify_on_for`, and whether the bot can't reach you) in its state file; Telegram keeps the messages it sent you (role, chat title, link, alerts). On the privacy policy, section 4 says Telegram's "Standard Policy applies by default to all TPA that don't provide a privacy policy of their own", so this bot needs none of its own. **Unsure:** nothing open beyond your mark; sends are a few per post, far under the 30 a second in 6.2.5 | **yes** (owner, 2026-11-21: "I read T0 line 13 in `docs/ux-profile.md` for #122, I approve") |
+| 13 | A bot "must not harass or spam users with unsolicited messages"; it "must be bound by a privacy policy that is easily accessible to their users"; no collecting or storing data "beyond what is essential" | [Bot Developer Terms](https://telegram.org/tos/bot-developers) 5.2(b), 4, 4.3 (agent read 2026-11-21; the page has no revision date) | with `notify_bot_token` (#122) your own bot sends only to you, its owner, after you press Start: no other users, no group or channel. Since #160 it also reads its chat (`getUpdates`) for your button presses and `/status`, `/stats`, `/help`, from your own user id only (everyone else is ignored without an answer, and only a count is logged); it keeps the next update's number and a random token per review button (`bot_updates_offset`, `review_button:<id>`) in the state file. tele-notify keeps only your own user id and two flags for this (`notify_chat_id`, `notify_on_for`, and whether the bot can't reach you) in its state file; Telegram keeps the messages it sent you (role, chat title, link, alerts). On the privacy policy, section 4 says Telegram's "Standard Policy applies by default to all TPA that don't provide a privacy policy of their own", so this bot needs none of its own. **Unsure:** nothing open beyond your mark; sends are a few per post, far under the 30 a second in 6.2.5 | **yes** (owner, 2026-11-21: "I read T0 line 13 in `docs/ux-profile.md` for #122, I approve") |
 
 If the account is banned without a breach, Telegram's page says to write to recover@telegram.org (Obtaining).
 
@@ -424,6 +429,8 @@ None.
 4. Accepting the proposed Not-checked reasons (#85, #86), and your own access needs.
 5. Confirming the T0 checklist the agent drafts.
 6. Changing the public channel's description to the agent's draft (MSG6).
+7. The notification bot now takes commands and button presses (#160): T0 line 13 below says what changed; it was
+   approved before the bot had commands, so it needs your mark again.
 
 ## Mapping of the project policy (TN-R) to this policy
 

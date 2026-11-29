@@ -10,7 +10,7 @@
 ## | `processed` | every message judged: chat, id, verdict, role, reasons, when, and the post's own Telegram date (`posted_at`, for forwarding latency, #74). Lets the bot skip messages it has already seen (restarts, the startup backlog overlapping live updates) and gives the numbers for `telenotify stats` (#12–#15) |
 ## | `published` | the text of what was published, for duplicate detection |
 ## | `reviews` | the review queue: unclear posts waiting for you to send or discard them (`telenotify review`). Your decisions double as labels for the test corpus. An approved post waits `undoWindowSeconds` (`send_after`) before the bot sends it, so it can be taken back (#62) |
-## | `meta` | small values: the last heartbeat (downtime alerts), the watched chats you lost access to (`chat_access:<chat>`), your user id for your own bot (`notify_chat_id`) |
+## | `meta` | small values: the last heartbeat (downtime alerts), the watched chats you lost access to (`chat_access:<chat>`), your user id for your own bot (`notify_chat_id`), the next update to read from its chat (`bot_updates_offset`) and each review's button token (`review_button:<id>`, #160) |
 ##
 ## You can open the file with any SQLite tool (`sqlite3 state.sqlite3`).
 ##
@@ -33,6 +33,7 @@ type
     chatTitle*, text*, reasons*, role*, link*, status*: string
     at*: int64
     sendAfter*: int64       ## approved posts: not sent before this time (Unix seconds); 0 = at once
+    decidedAt*: int64       ## when you decided it (Unix seconds); 0 = not decided
     albumIds*: seq[int64]   ## the messages to forward: the album, or just msgId
 
 proc now(): int64 = getTime().toUnix
@@ -322,18 +323,46 @@ proc addReview*(s: State, chat, msg: int64, title, text, reasons, role, link: st
 
 proc reviewsWithStatus(s: State, status: string, dueBy = high(int64)): seq[Review] =
   for r in s.db.fastRows(sql"""SELECT id, chat_id, msg_id, chat_title, text, reasons, role, link,
-                               status, at, COALESCE(album_ids, ''), COALESCE(send_after, 0) FROM reviews
+                               status, at, COALESCE(album_ids, ''), COALESCE(send_after, 0),
+                               COALESCE(decided_at, 0) FROM reviews
                                WHERE status = ? AND (send_after IS NULL OR send_after <= CAST(? AS INTEGER))
                                ORDER BY at""",
                          status, dueBy):
     var rv = Review(id: parseBiggestInt(r[0]), chatId: parseBiggestInt(r[1]),
                     msgId: parseBiggestInt(r[2]), chatTitle: r[3], text: r[4], reasons: r[5],
                     role: r[6], link: r[7], status: r[8], at: parseBiggestInt(r[9]),
-                    sendAfter: parseBiggestInt(r[11]))
+                    sendAfter: parseBiggestInt(r[11]), decidedAt: parseBiggestInt(r[12]))
     for i in r[10].split(','):
       if i != "": rv.albumIds.add parseBiggestInt(i)
     if rv.albumIds.len == 0: rv.albumIds = @[rv.msgId]
     result.add rv
+
+proc reviewById*(s: State, id: int64): tuple[found: bool, review: Review] =
+  ## One review, whatever its status (the notification bot's buttons, #160).
+  for r in s.db.fastRows(sql"""SELECT id, chat_id, msg_id, COALESCE(chat_title, ''), COALESCE(text, ''),
+                               COALESCE(reasons, ''), COALESCE(role, ''), COALESCE(link, ''),
+                               COALESCE(status, ''), COALESCE(at, 0), COALESCE(send_after, 0),
+                               COALESCE(decided_at, 0) FROM reviews WHERE id = ?""", id):
+    return (true, Review(id: parseBiggestInt(r[0]), chatId: parseBiggestInt(r[1]),
+                         msgId: parseBiggestInt(r[2]), chatTitle: r[3], text: r[4], reasons: r[5],
+                         role: r[6], link: r[7], status: r[8], at: parseBiggestInt(r[9]),
+                         sendAfter: parseBiggestInt(r[10]), decidedAt: parseBiggestInt(r[11])))
+
+proc reviewIdFor*(s: State, chat, msg: int64): int64 =
+  ## The review queue's id for a post, 0 if it isn't there.
+  let v = s.db.getValue(sql"SELECT id FROM reviews WHERE chat_id = ? AND msg_id = ?", chat, msg)
+  if v == "": 0'i64 else: parseBiggestInt(v)
+
+proc undoReview*(s: State, id: int64, status: string): bool =
+  ## Put a review decided as `status` ("to_send", "discarded" or "kept")
+  ## back in the queue, only if it still has that status: the terminal
+  ## screen's undo (store.py `undo`), as one statement. The bot claims an
+  ## approved post with the same kind of statement on "to_send"
+  ## (`claimReview`), so exactly one of the two wins (#62, #76).
+  if status notin ["to_send", "discarded", "kept"]: return false
+  s.db.exec(sql"""UPDATE reviews SET status = 'pending', decided_at = NULL, send_after = NULL
+                   WHERE id = ? AND status = ?""", id, status)
+  s.db.getValue(sql"SELECT changes()") == "1"
 
 proc pendingReviews*(s: State): seq[Review] =
   ## Posts waiting for your decision.
@@ -530,6 +559,14 @@ proc getMeta*(s: State, key: string): string =
 proc setMeta*(s: State, key, value: string) =
   s.db.exec(sql"INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", key, value)
 
+proc deleteMeta*(s: State, key: string) =
+  s.db.exec(sql"DELETE FROM meta WHERE key = ?", key)
+
+proc metaKeys*(s: State, prefix: string): seq[string] =
+  ## The meta keys that start with `prefix`.
+  for r in s.db.fastRows(sql"SELECT key FROM meta WHERE substr(key, 1, ?) = ?", prefix.len, prefix):
+    result.add r[0]
+
 proc botRunning*(s: State, at = now()): bool =
   ## Is a bot on this file running? Its heartbeat (`last_alive`, every
   ## minute) is under 120 s old and it didn't record a clean stop. The
@@ -568,14 +605,18 @@ const statsSql* = """SELECT chat_title,
   # MAX(at): SQLite then takes chat_title from the newest row (a renamed chat).
   # `, chat_id`: equal counts in the same order every time.
 
+proc statsSince*(s: State, since: int64): seq[StatRow] =
+  ## `stats` for the posts judged after `since` (Unix seconds).
+  # An album is one post, however many pictures: count its first row only.
+  for r in s.db.fastRows(sql(statsSql), since):
+    result.add StatRow(chat: r[0], verdicts: [parseInt(r[1]), parseInt(r[2]), parseInt(r[3])],
+                       forwarded: parseInt(r[4]))
+
 proc stats*(s: State, days: int): seq[StatRow] =
   ## Per chat over the last `days` days: how many messages got each verdict
   ## and how many were actually forwarded (#12, #13, #15), including posts
   ## you approved in `telenotify review` once they've been sent.
-  # An album is one post, however many pictures: count its first row only.
-  for r in s.db.fastRows(sql(statsSql), now() - days * 86400):
-    result.add StatRow(chat: r[0], verdicts: [parseInt(r[1]), parseInt(r[2]), parseInt(r[3])],
-                       forwarded: parseInt(r[4]))
+  s.statsSince(now() - days * 86400)
 
 type Latency* = object
   ## Seconds from a post's own Telegram date to its publishing in your channel.
@@ -695,6 +736,11 @@ proc markLoginNeeded*(s: State, alert: string): bool {.discardable.} =
   except CatchableError as e:
     s.db.exec(sql"ROLLBACK")
     raise e
+
+proc lastAlert*(s: State): tuple[at: int64, text: string] =
+  ## The newest alert, (0, "") when there is none.
+  for r in s.db.fastRows(sql"SELECT COALESCE(at, 0), COALESCE(text, '') FROM alerts ORDER BY id DESC LIMIT 1"):
+    return (parseBiggestInt(r[0]), r[1])
 
 proc alertTexts*(s: State, limit = 50): seq[string] =
   ## Newest first.

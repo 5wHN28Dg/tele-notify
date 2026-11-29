@@ -54,6 +54,15 @@
 ## * `notify_published`, `notify_review` (default true): turn off the bot's
 ##   messages for published posts, or for posts for review. Alerts follow
 ##   `alerts`: `"alerts": false` keeps them out of the bot too.
+## * `bot_control` (default: on for the real bot, off for a dry run): with
+##   `notify_bot_token`, the bot also takes your orders in its chat (#160):
+##   each post for review comes with Send, Discard and Match buttons (and
+##   Undo while the undo window is open), and it answers /status, /stats
+##   and /help. Only your own account (the user id kept as
+##   `notify_chat_id`); everyone else is ignored. A dry run leaves it off
+##   unless it is `true`: Telegram gives a bot's updates to one reader only,
+##   so a dry run beside the real bot on the same token would take its
+##   button presses. `false` turns it off. Anything else is refused.
 ## * `forward_fallback` (default "link"): what goes to `target_chat` when a
 ##   source chat won't let a matched post be forwarded (#80). "link": the
 ##   old "match: <role>" and "post link: <link>" lines. "summary": a short
@@ -75,6 +84,12 @@ type
     ## What the bot posts when forwarding a match is blocked (#80).
     ffLink = "link"         ## "match: <role>" + "post link: <link>" (the old text)
     ffSummary = "summary"   ## its own short summary of the post (summary.nim)
+
+  BotControl* = enum
+    ## `bot_control` (#160).
+    bcDefault   ## not set: on for the real bot, off for a dry run
+    bcOn        ## true
+    bcOff       ## false
 
   Config* = object
     levels*: KeywordList        ## explicit entry-level words ("intern", "حديث التخرج")
@@ -110,6 +125,7 @@ type
     undoSeconds*: int          ## an approved review waits this long before it's sent, so it can be undone; 0 = at once (#62)
     instagramFrontend*: string ## a kittygram's address: read linked Instagram posts (#114)
     forwardFallback*: ForwardFallback  ## when forwarding is blocked: a link or a summary (#80)
+    botControl*: BotControl    ## buttons and commands in your notification bot's chat (#160)
     apiId*: int
     apiHash*: string
     chats*: seq[int64]
@@ -253,6 +269,12 @@ proc parseConfig*(j: JsonNode): Config =
   else:
     raise newException(ConfigError, "config key 'forward_fallback' must be \"link\" (the default) or " &
                        "\"summary\", found: " & $fallback)
+  let control = j{"bot_control"}
+  if control == nil or control.kind == JNull: result.botControl = bcDefault
+  elif control.kind == JBool: result.botControl = (if control.getBool: bcOn else: bcOff)
+  else:
+    raise newException(ConfigError, "config key 'bot_control' must be true or false (or left out: on for " &
+                       "the real bot, off for a dry run), found: " & $control)
   result.apiId = j{"api_id"}.getInt(0)
   result.apiHash = j{"api_hash"}.getStr("")
   result.targetChat = j{"target_chat"}.getBiggestInt(0)
@@ -263,6 +285,16 @@ proc parseConfig*(j: JsonNode): Config =
     raise newException(ConfigError, "config has no role keywords (entry_level_role_* / mid_level_general_role_*)")
   if result.locations.len == 0:
     raise newException(ConfigError, "config has no location_keywords_*")
+
+proc botControlOn*(cfg: Config, dryRun: bool): bool =
+  ## Does this run read its notification bot's chat for buttons and
+  ## commands (#160)? Needs `notify_bot_token`; `bot_control` left out
+  ## means the real bot only.
+  if cfg.notifyBotToken == "": return false
+  case cfg.botControl
+  of bcOn: true
+  of bcOff: false
+  of bcDefault: not dryRun
 
 proc configCandidates*(): seq[string] =
   ## Where config.json is looked for when no --config is given, in order:
