@@ -9,13 +9,16 @@ the file directly.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
+import pwd
 import tempfile
 import time
 from pathlib import Path
 
+from ..prefs import shown_path, why_not_written
 from ..store import Review, Store
 
 DECIDED = ("to_send", "sending", "sent", "discarded", "kept")
@@ -95,6 +98,59 @@ def _rewrite(path: Path, lid: str, line: bytes | None) -> None:
             raise
     finally:
         os.close(lock_fd)   # releases the lock
+
+
+def _account(uid: int) -> str:
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def _owner(folder: Path) -> int:
+    """Who owns `folder` (this account if it can't be told)."""
+    try:
+        return folder.stat().st_uid
+    except OSError:
+        return os.getuid()
+
+
+def _label_trouble(error: OSError | ValueError, path: Path | None) -> tuple[str, str]:
+    """Where the labels file couldn't be written and why, and what to do, in plain words (#158).
+    The folder named is the one the write was refused in: the parent of what failed (error.filename:
+    the corpus folder mkdir couldn't make, or the lock / temporary / labels file)."""
+    path = path or labels_path()
+    if not isinstance(error, OSError):   # e.g. a NUL in $TELENOTIFY_LABELS
+        return (f"at {shown_path(path)} (that path can't be used)",
+                "Check TELENOTIFY_LABELS, or unset it to use the corpus folder")
+    failed = Path(os.fsdecode(error.filename)) if error.filename else path
+    folder = failed.parent
+    if error.errno == errno.EEXIST:      # mkdir(exist_ok=True) on a file of the corpus folder's name
+        why, todo = "a file is in the way where its folder should be", "Remove or rename that file"
+    else:
+        why, todo = why_not_written(error)
+    where = f"in {shown_path(folder)}"
+    if error.errno in (errno.EACCES, errno.EPERM):
+        owner = _owner(folder)
+        if owner != os.getuid():         # e.g. ~/.local/share made by root on a server
+            todo = (f"That folder belongs to {_account(owner)}: as root, run "
+                    f"chown {_account(os.getuid())}: {folder}")
+    return f"{where} ({why})", todo
+
+
+def label_not_saved(error: OSError | ValueError, undo_key: str, path: Path | None = None) -> str:
+    """The note when write_label failed: the decision is saved, only its corpus label isn't; where,
+    why and what to do. The raw error isn't in it (the screen logs that)."""
+    where, todo = _label_trouble(error, path)
+    return (f"your decision is saved; only its test label (for telenotify eval) couldn't be saved {where}. "
+            f"{todo}, then press {undo_key} and decide again to keep the label.")
+
+
+def label_not_removed(error: OSError | ValueError, path: Path | None = None) -> str:
+    """The note when remove_label failed after an undo: the old label stays in the file."""
+    where, todo = _label_trouble(error, path)
+    return (f"but its old test label (for telenotify eval) couldn't be taken out {where}. "
+            f"{todo}; deciding it again replaces that label.")
 
 
 def history(store: Store, limit: int = 50) -> list[Review]:

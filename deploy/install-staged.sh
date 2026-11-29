@@ -54,6 +54,33 @@ tmps=$d
 tar -xzf - -C "$d"
 
 # 1. everything that can fail; nothing installed changes here
+# The screen saves each review decision as a test label in
+# ~/.local/share/tele-notify-corpus (#158). Only a warning: the bot and the
+# decisions don't need it.
+corpus=$HOME/.local/share/tele-notify-corpus
+p=$corpus
+while [ ! -e "$p" ] && [ ! -L "$p" ] && [ "$p" != / ]; do
+  p=$(dirname "$p")
+done
+if [ ! -d "$p" ] || [ ! -w "$p" ] || [ ! -x "$p" ]; then
+  me=$(id -un)
+  if [ "$p" = "$corpus" ]; then
+    what="the folder $p"
+  else
+    what="$p (where $corpus must be made)"
+  fi
+  if [ ! -d "$p" ]; then
+    warn "warning: $p is a file where the Review screen needs a folder, so it can't save its test labels for telenotify eval (your review decisions are still saved). To fix it, move that file away."
+  else
+    owner=$(stat -c %U "$p" 2>/dev/null || echo "another account")
+    if [ "$owner" = "$me" ]; then
+      fix="run: chmod u+rwx $p"
+    else
+      fix="run as root: chown $me: $p"
+    fi
+    warn "warning: $what isn't writable by $me (it belongs to $owner), so the Review screen can't save its test labels for telenotify eval (your review decisions are still saved). To fix it, $fix"
+  fi
+fi
 "$d/telenotify" --help >/dev/null || fail "the new bot does not start on this server (glibc, libssl, libsqlite3?); nothing was changed" 3
 if [ -f "$d/libtdjson.so" ]; then
   libs=$(ldd "$d/libtdjson.so") || fail "ldd cannot read the new TDLib; nothing was changed"

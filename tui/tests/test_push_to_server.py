@@ -461,3 +461,83 @@ def test_a_failed_reload_keeps_a_self_update_turned_off(tmp_path):
     (s.units / "tele-notify-update.timer").write_text("old timer\n")
     s.run(fail="daemon-reload")
     assert (s.units / "tele-notify-update.timer").exists()
+
+
+# ------------------------------------------------- the corpus folder's check (#158)
+
+needs_non_root = pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+ME = subprocess.run(["id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _fake_owner(s: Server, owner: str) -> None:
+    """stat -c %U on the "server" names `owner` (the tests can't make a folder root's)."""
+    real = shutil.which("stat")
+    _exe(s.tmp / "remote-fakes" / "stat", "#!/bin/sh\n"
+                                          f'if [ "$1" = -c ] && [ "$2" = %U ]; then echo {owner}; exit 0; fi\n'
+                                          f'exec "{real}" "$@"\n')
+
+
+@needs_non_root
+def test_a_share_folder_the_account_cant_write_is_warned_about_before_installing(tmp_path):
+    """As on the server on 2026-11-29: ~/.local/share belongs to root, so the screen can't make
+    ~/.local/share/tele-notify-corpus for its labels. Said plainly, with the fix; the install goes on."""
+    s = Server(tmp_path)
+    share = s.home / ".local" / "share"
+    share.mkdir(parents=True)
+    share.chmod(0o555)
+    _fake_owner(s, "root")
+    try:
+        r = s.run()
+    finally:
+        share.chmod(0o755)
+    assert r.returncode == 0, r.stderr
+    assert (f"warning: {share} (where {share}/tele-notify-corpus must be made) isn't writable by {ME} "
+            "(it belongs to root), so the Review screen can't save its test labels for telenotify eval "
+            f"(your review decisions are still saved). To fix it, run as root: chown {ME}: {share}") in r.stderr
+    assert (s.bin / "telenotify").read_text() == NEW_BOT          # only a warning: installed
+    # said before anything is installed: a new bot that can't start here stops the push right after it
+    share.chmod(0o555)
+    try:
+        r = s.run(fail="bot")
+    finally:
+        share.chmod(0o755)
+    assert r.returncode == 3
+    assert f"run as root: chown {ME}: {share}" in r.stderr
+
+
+@needs_non_root
+def test_a_corpus_folder_of_our_own_that_isnt_writable_gets_chmod(tmp_path):
+    s = Server(tmp_path)
+    corpus = s.home / ".local" / "share" / "tele-notify-corpus"
+    corpus.mkdir(parents=True)
+    corpus.chmod(0o500)
+    try:
+        r = s.run()
+    finally:
+        corpus.chmod(0o700)
+    assert r.returncode == 0, r.stderr
+    assert f"warning: the folder {corpus} isn't writable by {ME} (it belongs to {ME})" in r.stderr
+    assert f"To fix it, run: chmod u+rwx {corpus}" in r.stderr
+
+
+def test_a_file_where_the_corpus_folder_goes_is_warned_about(tmp_path):
+    s = Server(tmp_path)
+    corpus = s.home / ".local" / "share" / "tele-notify-corpus"
+    corpus.parent.mkdir(parents=True)
+    corpus.write_text("")
+    r = s.run()
+    assert r.returncode == 0, r.stderr
+    assert f"warning: {corpus} is a file where the Review screen needs a folder" in r.stderr
+    assert "To fix it, move that file away." in r.stderr
+
+
+@pytest.mark.parametrize("made", ["none", "share", "corpus"])
+def test_a_writable_corpus_folder_or_parent_is_not_warned_about(tmp_path, made):
+    s = Server(tmp_path)
+    if made == "share":
+        (s.home / ".local" / "share").mkdir(parents=True)
+    elif made == "corpus":
+        (s.home / ".local" / "share" / "tele-notify-corpus").mkdir(parents=True)
+    r = s.run()
+    assert r.returncode == 0, r.stderr
+    assert "tele-notify-corpus" not in r.stderr
