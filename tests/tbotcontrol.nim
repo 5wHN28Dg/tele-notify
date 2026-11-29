@@ -600,12 +600,12 @@ suite "bot control: polling (#160)":
     r.st.setMeta(buttonKeyPrefix & "777", "abcdefabcdef")    # its review is gone
     r.clock[] += 8 * 86400
     let db = open(r.dir / "state.sqlite3", "", "", "")
-    db.exec(sql"UPDATE reviews SET decided_at = ? WHERE id = ?", r.at - 86400, c)
+    db.exec(sql"UPDATE reviews SET decided_at = ? WHERE id = ?", r.at - 8 * 86400, c)
     db.close()
     r.c.pruneTokens()
     check r.st.getMeta(buttonKeyPrefix & $a) != ""     # pending
     check r.st.getMeta(buttonKeyPrefix & $b) == ""     # sent 8 days ago
-    check r.st.getMeta(buttonKeyPrefix & $c) != ""     # a discard can still be undone
+    check r.st.getMeta(buttonKeyPrefix & $c) != ""     # a discard 8 days old can still be undone
     check r.st.getMeta(buttonKeyPrefix & "777") == ""
 
 suite "review rv166: the saved offset and the menu":
