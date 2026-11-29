@@ -40,8 +40,9 @@ from ..store import BUSY, Judged, is_busy, unreadable_note
 from . import search_data
 
 DEBOUNCE_SECONDS = 0.35
-JUDGE_CANCELLED_CHANGED = "Re-judge cancelled: you changed the search."
-JUDGE_CANCELLED_BOX = "Re-judge cancelled: you went back to the search box."
+JUDGE_CANCELLED_CHANGED = "Re-judge cancelled: you changed the search. Select a post and press j to re-judge it."
+JUDGE_CANCELLED_BOX = ("Re-judge cancelled: you went back to the search box. "
+                       "Select a post and press j to re-judge it.")
 LOCK_WAIT_SECONDS = 10      # how long a search waits for the bot's lock in all,
 LOCK_STEP_SECONDS = 0.25    # in steps this long, checking whether it was replaced
 CHATS_LOADING = "loading chats…"
@@ -148,6 +149,7 @@ class SearchPane(Vertical):
     SearchPane #judge-buttons { height: auto; margin: 1 0 0 0; }
     SearchPane #judge-buttons Button { margin-right: 1; min-width: 10; }
     SearchPane #judge-result { margin: 1 0 0 0; }
+    SearchPane #judge-dropped { margin: 1 0 0 0; display: none; }
     SearchPane #search-detail-text { margin: 1 0 0 0; }
     SearchPane #paste { display: none; height: 1fr; }
     SearchPane.pasting #paste { display: block; }
@@ -190,6 +192,7 @@ class SearchPane(Vertical):
                     yield Button("Re-judge now (j)", id="rejudge", variant="primary")
                     yield Button("+ links (J)", id="rejudge-links")
                 yield Static("", id="judge-note", classes="muted")
+                yield Static("", id="judge-dropped")   # a cancelled re-judge, in words that wrap
                 yield PostView("", id="judge-result")
                 yield PostView("", id="search-detail-text")
         with Vertical(id="paste"):
@@ -365,7 +368,8 @@ class SearchPane(Vertical):
             self._drop_deferred_judge(JUDGE_CANCELLED_CHANGED)
         dropped = self._judge_dropped or dropped
         if dropped:   # filling cleared the note: say it once more, over these results
-            self._judge_say(Text(dropped, style="yellow"))
+            self._show_dropped(dropped)
+            self._judge_dropped = ""
         count = self.query_one("#count", Static)
         if note:
             self.query_one("#search-detail-head", Static).update(Text(note, style="bold"))
@@ -427,13 +431,24 @@ class SearchPane(Vertical):
         if self._deferred_judge is None:
             return
         self._deferred_judge = None
-        self._judge_say(Text(why, style="yellow"))
+        self._judge_say("")
+        self._show_dropped(why)
         self._judge_dropped = why
 
+    def _show_dropped(self, why: str) -> None:
+        """The cancel note, in the theme's own text colour (readable in both themes and
+        under NO_COLOR) and in a Static that wraps: the PostView below doesn't."""
+        note = self.query_one("#judge-dropped", Static)
+        note.update(Text(why))
+        note.display = bool(why)
+        if why:   # at 80 x 24 the panel's lower part is out of sight: scroll the note in
+            self.call_after_refresh(note.scroll_visible, animate=False)
+
     def _judge_say(self, content) -> None:
-        """Write the re-judge area. Anything written there replaces a cancel note
-        still waiting to be said again over the next results."""
+        """Write the re-judge area. Anything written there replaces a cancel note,
+        also one still waiting to be said again over the next results."""
         self._judge_dropped = ""
+        self._show_dropped("")
         self.query_one("#judge-result", Static).update(content)
 
     def _focus_moved(self, widget) -> None:
@@ -537,6 +552,7 @@ class SearchPane(Vertical):
         if self._pending is not None and self._pending[2]:
             self._deferred_judge = follow_links   # pressed after Enter: judge the new first result
             return
+        self._deferred_judge = None   # judged now: an older j still waiting is replaced, quietly
         j = self._selected
         if j is None:
             return

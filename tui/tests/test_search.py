@@ -15,7 +15,12 @@ from telenotify_tui import bot
 from telenotify_tui.app import TeleNotifyApp
 from telenotify_tui.postview import PostView
 from telenotify_tui.screens import search_data
-from telenotify_tui.screens.search import SearchPane, row_key
+from telenotify_tui.screens.search import (
+    JUDGE_CANCELLED_BOX,
+    JUDGE_CANCELLED_CHANGED,
+    SearchPane,
+    row_key,
+)
 from telenotify_tui.store import Store
 
 
@@ -712,10 +717,10 @@ async def test_a_queued_rejudge_is_dropped_when_you_go_back_and_type(paths, tmp_
             release.set()
             await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
                         "the Enter's results show")
-            assert "Re-judge cancelled" in text_of(app, "#judge-result")
+            assert "Re-judge cancelled" in text_of(app, "#judge-dropped")
             await settle(app, pilot)
             assert calls == []
-            assert "Re-judge cancelled" in text_of(app, "#judge-result")
+            assert "Re-judge cancelled" in text_of(app, "#judge-dropped")
         finally:
             release.set()
 
@@ -735,7 +740,7 @@ async def test_a_queued_rejudge_is_dropped_when_a_filter_changes(paths, tmp_path
             app.query_one("#verdict", Select).value = "publish"   # a newer, fast search
             await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
                         "the filtered results show")
-            assert "Re-judge cancelled: you changed the search." in text_of(app, "#judge-result")
+            assert text_of(app, "#judge-dropped") == JUDGE_CANCELLED_CHANGED
             assert app.focused is table
             release.set()
             await settle(app, pilot)
@@ -793,8 +798,8 @@ async def test_a_queued_rejudge_is_dropped_when_you_go_back_to_the_box(paths, tm
                         "the Enter's results show")
             await settle(app, pilot)
             assert calls == []
-            assert text_of(app, "#judge-result").strip() == \
-                "Re-judge cancelled: you went back to the search box."
+            assert text_of(app, "#judge-dropped") == JUDGE_CANCELLED_BOX
+            assert text_of(app, "#judge-result").strip() == ""
             assert app.focused is box
         finally:
             release.set()
@@ -829,7 +834,7 @@ async def test_a_cancel_note_never_covers_a_later_rejudge(paths, tmp_path, monke
                         "the Enter's results show")
             await settle(app, pilot)
             assert "now: publish" in text_of(app, "#judge-result")
-            assert "cancelled" not in text_of(app, "#judge-result")
+            assert "cancelled" not in text_of(app, "#judge-result") + text_of(app, "#judge-dropped")
         finally:
             release.set()
 
@@ -863,6 +868,138 @@ async def test_the_window_getting_the_focus_back_keeps_enters_move(paths, monkey
             await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
                         "the Enter's results show")
             await until(pilot, lambda: app.focused is table, "the results took the focus")
+        finally:
+            release.set()
+
+
+def two_gates(monkeypatch) -> tuple[list, threading.Event, threading.Event]:
+    """The search for "location" waits for the first event with no verdict filter
+    and for the second one with a filter; every (query, verdict) is recorded."""
+    search = search_data.search
+    queries: list = []
+    plain, filtered = threading.Event(), threading.Event()
+
+    def gated(store, query, verdict=None, *a, **k):
+        queries.append((query, verdict))
+        if query == "location":
+            (plain if verdict is None else filtered).wait(10)
+        return search(store, query, verdict, *a, **k)
+
+    monkeypatch.setattr(search_data, "search", gated)
+    return queries, plain, filtered
+
+
+@pytest.mark.parametrize("move_to_post_10", [True, False])
+async def test_a_newer_j_replaces_a_waiting_one_quietly(paths, tmp_path, monkeypatch, move_to_post_10):
+    """Enter, j (it waits), a changed verdict filter (a slow newer search; the focus
+    stays in the results), then j again: it judges at once and replaces the waiting
+    one. When the filtered search lands, no cancel note shows, and with post 10
+    (which it finds) selected, the verdict stays."""
+    calls = judge_calls(monkeypatch)
+    queries, plain, filtered = two_gates(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            pane = await open_search(app, pilot)
+            box = app.query_one("#q", Input)
+            table = app.query_one("#results", DataTable)
+            box.focus()
+            await pilot.press(*"location", "enter")
+            await until(pilot, lambda: app.focused is table and ("location", None) in queries,
+                        "the slow search started and Enter moved to the results")
+            await pilot.press("j")
+            await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+            app.query_one("#verdict", Select).value = "publish"
+            await until(pilot, lambda: ("location", "publish") in queries, "the filtered search started")
+            if move_to_post_10:
+                await pilot.press("down", "down")
+                await until(pilot, lambda: pane._selected.msg_id == 10, "post 10 is selected")
+            await pilot.press("j")
+            await until(pilot, lambda: len(calls) == 1 and "now: publish" in text_of(app, "#judge-result"),
+                        "the second j judged at once")
+            plain.set()
+            filtered.set()
+            await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                        "the filtered results show")
+            await settle(app, pilot)
+            assert len(calls) == 1
+            assert "cancelled" not in text_of(app, "#judge-dropped") + text_of(app, "#judge-result")
+            if move_to_post_10:
+                assert "now: publish" in text_of(app, "#judge-result")
+            assert app.focused is table
+        finally:
+            plain.set()
+            filtered.set()
+
+
+async def dropped_by_a_click(app, pilot, queries, release):
+    """Enter, j (it waits), a click back into the box, and the results land."""
+    pane, box, _table = await enter_on_slow_location(app, pilot, queries)
+    await pilot.press("j")
+    await until(pilot, lambda: pane._deferred_judge is False, "the j waits for the results")
+    await pilot.click("#q")
+    await until(pilot, lambda: app.focused is box and move_cancelled(pane), "the click put the focus back")
+    release.set()
+    await until(pilot, lambda: pane._pending is None and "1 result" in text_of(app, "#count"),
+                "the Enter's results show")
+    await settle(app, pilot)
+    return pane
+
+
+def drawn(app, selector: str) -> str:
+    """The words drawn in `selector`'s region, its lines joined by spaces."""
+    from audit import svg
+    w, h = app.size
+    lines = svg.text(app.export_screenshot(), w, h).splitlines()
+    r = app.query_one(selector).region
+    assert r.height > 0, f"{selector} isn't shown"
+    return " ".join(" ".join(line[r.x:r.right].split()) for line in lines[r.y:r.bottom]).strip()
+
+
+@pytest.mark.parametrize("size", [(80, 24), (120, 40)])
+async def test_the_cancel_note_is_drawn_whole(paths, tmp_path, monkeypatch, size):
+    """The note wraps in the detail panel instead of being cut off at its edge."""
+    judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=size) as pilot:
+        try:
+            await dropped_by_a_click(app, pilot, queries, release)
+            await until(pilot, lambda: app.query_one("#detail").region.contains_region(
+                app.query_one("#judge-dropped").region), "the note scrolled into sight")
+            assert drawn(app, "#judge-dropped") == JUDGE_CANCELLED_BOX
+        finally:
+            release.set()
+
+
+@pytest.mark.parametrize("theme, no_color", [("textual-dark", False), ("textual-light", False),
+                                             ("textual-dark", True), ("textual-light", True)])
+async def test_the_cancel_note_is_readable(paths, tmp_path, monkeypatch, theme, no_color):
+    """At least 4.5:1 in both themes and under NO_COLOR (Textual's monochrome filter),
+    measured cell by cell from the screen's own SVG, as the audit does."""
+    from audit.svg import contrast_exact, parse
+    if no_color:
+        monkeypatch.setenv("NO_COLOR", "1")
+    else:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    judge_calls(monkeypatch)
+    queries, release = gated_location(monkeypatch)
+    no_typing_search(monkeypatch)
+    app = TeleNotifyApp(fake_binary(paths, tmp_path), refresh_seconds=0)
+    async with app.run_test(size=(120, 40)) as pilot:
+        try:
+            app.theme = theme
+            await pilot.pause()
+            assert app.no_color == no_color
+            await dropped_by_a_click(app, pilot, queries, release)
+            r = app.query_one("#judge-dropped").region
+            grid = parse(app.export_screenshot(), *app.size)
+            cells = [c for row in grid.cells[r.y:r.bottom] for c in row[r.x:r.right] if c.ch.strip()]
+            assert cells and all(c.fg and c.bg for c in cells)
+            worst = min(contrast_exact(c.fg, c.bg) for c in cells)
+            assert worst >= 4.5, f"{theme}, NO_COLOR={no_color}: {worst:.2f}:1"
         finally:
             release.set()
 
