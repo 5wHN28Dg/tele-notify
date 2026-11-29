@@ -50,6 +50,7 @@ from textual.widgets.option_list import Option
 
 from .. import bot
 from ..clean import clean
+from ..dropdown import Dropdown
 from ..postview import PostView
 from ..rtl import Block, visual
 from ..store import BUSY_NOTE, Alert, ChatStats, Judged, Store, is_busy, unreadable_note
@@ -583,8 +584,8 @@ class DashboardPane(Vertical):
                 yield Static("", id="svc-result", classes="muted")
             with Vertical(id="dash-activity"):
                 with Horizontal(id="period-row"):
-                    yield Select([(name, kind) for kind, name in dd.PERIODS], value=self.choice.kind,
-                                 allow_blank=False, compact=True, id="period")
+                    yield Dropdown([(name, kind) for kind, name in dd.PERIODS], value=self.choice.kind,
+                                   allow_blank=False, compact=True, id="period")
                     yield Button("Dates…", id="period-range", compact=True)
                 yield Static("", id="totals")
                 yield Static("", id="chart")
