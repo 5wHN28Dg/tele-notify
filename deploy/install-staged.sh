@@ -60,7 +60,8 @@ tar -xzf - -C "$d"
 corpus=$HOME/.local/share/tele-notify-corpus
 me=$(id -un)
 owner_of() {
-  stat -c %U "$1" 2>/dev/null || ls -ld "$1" 2>/dev/null | awk '{print $3}' || echo "another account"
+  o=$(stat -c %U "$1" 2>/dev/null) || o=$(ls -ld "$1" 2>/dev/null | awk '{print $3}')
+  printf "%s\n" "${o:-another account}"
 }
 labels_warn() {
   warn "warning: $1, so the Review screen can't save its test labels for telenotify eval (your review decisions are still saved). To fix it, $2"

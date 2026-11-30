@@ -51,14 +51,14 @@ proc labelsPath*(): string =
 
 proc parseLine(line: string): Option[JsonNode] =
   ## The line as JSON, read by the rules of Python's json.loads, which the
-  ## screen uses: UTF-8 with an optional BOM; no comments (Nim's parser
-  ## skips them); no control characters inside strings. Still read
+  ## screen uses: UTF-8 (a BOM only at the start: Nim's parser already
+  ## reads it so, as Python does); no comments (Nim's parser skips them);
+  ## no control characters inside strings. Still read
   ## differently: NaN and Infinity (Python reads them, here the line is
   ## invalid), UTF-16 or UTF-32 lines (Python guesses their encoding),
   ## numbers beyond 64 bits. Such lines are never written by the screen, and
   ## a local one is kept as it is in any case.
-  var text = line
-  if text.startsWith("\xEF\xBB\xBF"): text = text[3 .. ^1]
+  let text = line
   if validateUtf8(text) != -1: return none(JsonNode)
   var inString, escaped = false
   for c in text:

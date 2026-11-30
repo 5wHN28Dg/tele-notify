@@ -60,6 +60,8 @@ suite "merge":
     check lineId("\xff{\"id\": 1}").isNone
     check lineId("{\"id\": \"-1:\xff\"}").isNone   # JSON, but not UTF-8: Python can't read it
     check lineId("\xEF\xBB\xBF{\"id\": \"-1:5\"}") == some("-1:5")   # a UTF-8 BOM, as Python reads it
+    check lineId("{\"id\": \"-1:5\"}\xEF\xBB\xBF").isNone          # but only at the start, as for Python
+    check lineId("{\xEF\xBB\xBF\"id\": \"-1:5\"}").isNone
     check lineId("{\"id\": \"-1:5\"} // note").isNone          # comments: not JSON for Python
     check lineId("/* x */ {\"id\": \"-1:5\"}").isNone
     check lineId("{\"id\": \"a/b\"}") == some("a/b")          # a slash inside a string is fine

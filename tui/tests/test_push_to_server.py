@@ -597,3 +597,24 @@ def test_a_writable_corpus_folder_or_parent_is_not_warned_about(tmp_path, made):
     r = s.run()
     assert r.returncode == 0, r.stderr
     assert "tele-notify-corpus" not in r.stderr
+
+
+@needs_non_root
+def test_an_owner_that_cant_be_told_is_said_as_another_account(tmp_path):
+    """Neither stat -c (not GNU) nor ls can tell the owner: the warning still reads plainly."""
+    s = Server(tmp_path)
+    share = s.home / ".local" / "share"
+    share.mkdir(parents=True)
+    share.chmod(0o555)
+    for tool in ("stat", "ls"):
+        real = shutil.which(tool)
+        _exe(s.tmp / "remote-fakes" / tool, "#!/bin/sh\n"
+                                            'case "$1" in -c|-ld) exit 1 ;; esac\n'
+                                            f'exec "{real}" "$@"\n')
+    try:
+        r = s.run()
+    finally:
+        share.chmod(0o755)
+    assert r.returncode == 0, r.stderr
+    assert f"isn't writable by {ME} (it belongs to another account)" in r.stderr
+    assert f"run as root: chown {ME}: {share}" in r.stderr
