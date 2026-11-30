@@ -59,6 +59,12 @@ suite "merge":
     check lineId("{\"id\": true}") == some("True")
     check lineId("\xff{\"id\": 1}").isNone
     check lineId("{\"id\": \"-1:\xff\"}").isNone   # JSON, but not UTF-8: Python can't read it
+    check lineId("\xEF\xBB\xBF{\"id\": \"-1:5\"}") == some("-1:5")   # a UTF-8 BOM, as Python reads it
+    check lineId("{\"id\": \"-1:5\"} // note").isNone          # comments: not JSON for Python
+    check lineId("/* x */ {\"id\": \"-1:5\"}").isNone
+    check lineId("{\"id\": \"a/b\"}") == some("a/b")          # a slash inside a string is fine
+    check lineId("{\"id\": \"a\tb\"}").isNone                # a raw control character in a string
+    check lineId("{\"id\": \"a\\\"/b\"}") == some("a\"/b")   # an escaped quote doesn't end the string
     check lineId("{\"text\": 1}").isNone
 
 suite "pull over ssh":
@@ -72,6 +78,8 @@ suite "pull over ssh":
     "for a; do cmd=$a; done\n" &
     "i=0; for a; do i=$((i+1)); [ $i -lt $# ] && printf '%s\\n' \"$a\" >> \"" & argsLog & "\"; done\n" &
     "if [ -n \"${FAKE_SSH_FAIL:-}\" ]; then echo 'ssh: connect to host x port 22: Connection refused' >&2; exit 255; fi\n" &
+    # ssh -vvv, say: far more on stderr than a pipe holds
+    "if [ -n \"${FAKE_SSH_NOISE:-}\" ]; then head -c 200000 /dev/zero | tr '\\0' x >&2; echo >&2; fi\n" &
     "exec env HOME=\"" & server & "\" sh -c \"$cmd\"\n")
   setFilePermissions(fakes / "ssh", {fpUserRead, fpUserWrite, fpUserExec})
   putEnv("PATH", fakes & ":" & getEnv("PATH"))
@@ -104,6 +112,45 @@ suite "pull over ssh":
     putEnv("FAKE_SSH_FAIL", "1")
     check cmdLabels(@["pull", "telenotify@example.invalid"]) == 1
     check readFile(here) == "mine\n"
+
+  test "a lot on ssh's stderr doesn't stop the pull":
+    createDir(server / ".local/share/tele-notify-corpus")
+    writeFile(server / remoteFile, label("-1:1", 5) & "\n")
+    putEnv("FAKE_SSH_NOISE", "1")
+    defer: delEnv("FAKE_SSH_NOISE")
+    check readRemote("telenotify@example.invalid", @[]) == label("-1:1", 5) & "\n"
+
+  test "a labels file there that can't be read is said, not taken for none yet":
+    let corpus = server / ".local/share/tele-notify-corpus"
+    createDir(corpus)
+    writeFile(server / remoteFile, label("-1:1", 5) & "\n")
+    setFilePermissions(server / remoteFile, {})
+    defer: setFilePermissions(server / remoteFile, {fpUserRead, fpUserWrite})
+    let msg = try: (discard readRemote("telenotify@example.invalid", @[]); "")
+              except IOError as e: e.msg
+    check msg == "the labels on telenotify@example.invalid can't be read there: " & server / remoteFile &
+      " is there but can not be read (not a readable file)"
+
+  test "a folder there that can't be searched is said, not taken for none yet":
+    let corpus = server / ".local/share/tele-notify-corpus"
+    createDir(corpus)
+    setFilePermissions(corpus, {fpUserRead})
+    defer: setFilePermissions(corpus, {fpUserRead, fpUserWrite, fpUserExec})
+    let msg = try: (discard readRemote("telenotify@example.invalid", @[]); "")
+              except IOError as e: e.msg
+    check msg == "the labels on telenotify@example.invalid can't be read there: " & corpus &
+      " can not be searched, so " & server / remoteFile & " can not be looked for"
+
+  test "a failing connection is said without blaming the server's file":
+    putEnv("FAKE_SSH_FAIL", "1")
+    let msg = try: (discard readRemote("telenotify@example.invalid", @[]); "")
+              except IOError as e: e.msg
+    check msg == "couldn't get the labels from telenotify@example.invalid (exit code 255: " &
+      "ssh: connect to host x port 22: Connection refused)"
+
+  test "--help after pull is help, not a mistake":
+    check cmdLabels(@["pull", "--help"]) == 0
+    check cmdLabels(@["pull", "-h"]) == 0
 
   test "TELENOTIFY_LABELS names the file here, as for the screen":
     createDir(server / ".local/share/tele-notify-corpus")

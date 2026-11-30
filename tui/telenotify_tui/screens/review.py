@@ -876,7 +876,7 @@ class ReviewPane(Vertical, can_focus=True):  # focusable so the keys work even w
                 write_label(r, status)
             except (OSError, ValueError) as e:
                 self.log.warning(f"corpus label for #{r.msg_id} not saved: {e!r}")
-                self._action_note = (f"#{r.msg_id}: {label_not_saved(e, self._undo_key())}", "warn")
+                self._action_note = (f"#{r.msg_id}: {label_not_saved(e, status, self._undo_key())}", "warn")
             self._last_now = now
             if status == "to_send":
                 self._decided_note = self._approved_note(r, now.send_after if now else None)

@@ -22,9 +22,25 @@ from std/unicode import validateUtf8
 const remoteFile* = ".local/share/tele-notify-corpus/review-labels.jsonl"
   ## The labels file on the server, under the ssh account's home.
 
-const remoteCommand* = "sh -c 'f=$HOME/" & remoteFile & "; [ ! -e \"$f\" ] || exec cat \"$f\"'"
-  ## Run by ssh on the server: the file, or nothing if there is none yet.
-  ## In sh -c, so the account's login shell doesn't matter.
+const remoteScript = "f=$HOME/" & remoteFile & "; " &
+  "if [ -e \"$f\" ]; then " &
+    "if [ -f \"$f\" ] && [ -r \"$f\" ]; then exec cat \"$f\"; fi; " &
+    "echo \"$f is there but can not be read (not a readable file)\" >&2; exit 3; " &
+  "fi; " &
+  "p=${f%/*}; " &
+  "while [ -n \"$p\" ] && [ ! -e \"$p\" ] && [ ! -L \"$p\" ]; do p=${p%/*}; done; " &
+  "if [ -n \"$p\" ] && { [ ! -d \"$p\" ] || [ ! -x \"$p\" ]; }; then " &
+    "echo \"$p can not be searched, so $f can not be looked for\" >&2; exit 3; " &
+  "fi"
+  ## The file, or nothing if there is none yet (exit 0). Exit 3 with a line on
+  ## stderr if it is there but can't be read, or a folder on its way can't be
+  ## searched (so "none yet" can't be told). No single quotes in it.
+
+const remoteCommand* = "sh -c '" & remoteScript & "'"
+  ## Run by ssh on the server, in sh -c, so the account's login shell doesn't matter.
+
+const unreadable = 3
+  ## remoteScript's exit code for a labels file there that can't be read.
 
 proc labelsPath*(): string =
   ## $TELENOTIFY_LABELS, or review-labels.jsonl in the private corpus folder
@@ -33,12 +49,35 @@ proc labelsPath*(): string =
   if env != "": expandTilde(env)
   else: getHomeDir() / ".local" / "share" / "tele-notify-corpus" / "review-labels.jsonl"
 
+proc parseLine(line: string): Option[JsonNode] =
+  ## The line as JSON, read by the rules of Python's json.loads, which the
+  ## screen uses: UTF-8 with an optional BOM; no comments (Nim's parser
+  ## skips them); no control characters inside strings. Still read
+  ## differently: NaN and Infinity (Python reads them, here the line is
+  ## invalid), UTF-16 or UTF-32 lines (Python guesses their encoding),
+  ## numbers beyond 64 bits. Such lines are never written by the screen, and
+  ## a local one is kept as it is in any case.
+  var text = line
+  if text.startsWith("\xEF\xBB\xBF"): text = text[3 .. ^1]
+  if validateUtf8(text) != -1: return none(JsonNode)
+  var inString, escaped = false
+  for c in text:
+    if inString:
+      if escaped: escaped = false
+      elif c == '\\': escaped = true
+      elif c == '"': inString = false
+      elif c < ' ': return none(JsonNode)
+    elif c == '"': inString = true
+    elif c == '/': return none(JsonNode)   # a comment: never JSON
+  try: some(parseJson(text))
+  except CatchableError: none(JsonNode)
+
 proc lineId*(line: string): Option[string] =
   ## The line's post id, as the screen's _line_id reads it: a line that
   ## isn't UTF-8, isn't JSON or isn't an object with "id" has none.
-  if validateUtf8(line) != -1: return none(string)
-  let j = try: parseJson(line)
-          except CatchableError: return none(string)
+  let parsed = parseLine(line)
+  if parsed.isNone: return none(string)
+  let j = parsed.get
   if j.kind != JObject or not j.hasKey("id"): return none(string)
   let id = j["id"]
   case id.kind   # Python's str() of the value
@@ -50,16 +89,16 @@ proc lineId*(line: string): Option[string] =
 
 proc lineAt(line: string): int64 =
   ## The line's "at" (when it was decided), 0 if it has none.
-  try:
-    let j = parseJson(line)
-    if j.kind == JObject and j{"at"} != nil and j["at"].kind == JInt: j["at"].getBiggestInt
-    else: 0
-  except CatchableError: 0
+  let parsed = parseLine(line)
+  if parsed.isNone: return 0
+  let j = parsed.get
+  if j.kind == JObject and j{"at"} != nil and j["at"].kind == JInt: j["at"].getBiggestInt
+  else: 0
 
 proc isLabel(line: string): bool =
   ## A line worth copying: an object with an id and a text label.
   if lineId(line).isNone: return false
-  let j = parseJson(line)
+  let j = parseLine(line).get
   j{"label"} != nil and j["label"].kind == JString
 
 type PullCounts* = object
@@ -151,19 +190,27 @@ proc mergeInto*(path, remote: string): PullCounts =
     raise
 
 proc readRemote*(target: string, sshOptions: seq[string]): string =
-  ## The server's labels file over ssh (empty if it has none). Raises
-  ## IOError naming what ssh said if it fails.
-  let p = startProcess("ssh", args = sshOptions & @[target, remoteCommand], options = {poUsePath})
+  ## The server's labels file over ssh (empty if it has none yet). Raises
+  ## IOError saying what went wrong. ssh's stderr goes to a temporary file,
+  ## not a pipe: read after stdout, a pipe would fill (ssh -vvv, say) and
+  ## stop ssh while this waits for its stdout, forever.
+  let (errFile, errPath) = createTempFile("tn-labels-ssh.", ".err")
+  errFile.close()
+  defer: removeFile(errPath)
+  # sh sends ssh's stderr to the file; "$0" is the file, "$@" ssh's arguments
+  let p = startProcess("sh", args = @["-c", "exec ssh \"$@\" 2>\"$0\"", errPath] & sshOptions &
+                       @[target, remoteCommand], options = {poUsePath})
   defer: p.close()
   p.inputStream.close()
   result = p.outputStream.readAll()
-  let err = p.errorStream.readAll()
   let code = p.waitForExit()
   if code != 0:
     var why = ""
-    for l in err.splitLines():
+    for l in readFile(errPath).splitLines():
       if l.strip() != "": why = l.strip()
-    raise newException(IOError, "couldn't read the labels on " & target & " (ssh exited with " & $code &
+    if code == unreadable:
+      raise newException(IOError, "the labels on " & target & " can't be read there: " & why)
+    raise newException(IOError, "couldn't get the labels from " & target & " (exit code " & $code &
       (if why != "": ": " & why else: "") & ")")
 
 proc shown(path: string): string =
@@ -187,7 +234,8 @@ const pullUsage* = "usage: telenotify labels pull USER@HOST [ssh options...]"
 
 proc cmdLabels*(args: seq[string]): int =
   ## `telenotify labels pull USER@HOST [ssh options...]`; the exit code.
-  if args.len >= 1 and args[0] in ["--help", "-h"]:
+  if (args.len >= 1 and args[0] in ["--help", "-h"]) or
+     (args.len == 2 and args[0] == "pull" and args[1] in ["--help", "-h"]):
     echo pullUsage
     return 0
   if args.len < 2 or args[0] != "pull" or args[1].startsWith("-"):

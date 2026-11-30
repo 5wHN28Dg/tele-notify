@@ -520,15 +520,71 @@ def test_a_corpus_folder_of_our_own_that_isnt_writable_gets_chmod(tmp_path):
     assert f"To fix it, run: chmod u+rwx {corpus}" in r.stderr
 
 
-def test_a_file_where_the_corpus_folder_goes_is_warned_about(tmp_path):
+@pytest.mark.parametrize("how", ["file", "dangling link"])
+def test_something_not_a_folder_where_the_corpus_folder_goes_is_warned_about(tmp_path, how):
     s = Server(tmp_path)
     corpus = s.home / ".local" / "share" / "tele-notify-corpus"
     corpus.parent.mkdir(parents=True)
-    corpus.write_text("")
+    if how == "file":
+        corpus.write_text("")
+    else:
+        corpus.symlink_to(tmp_path / "nowhere")
     r = s.run()
     assert r.returncode == 0, r.stderr
-    assert f"warning: {corpus} is a file where the Review screen needs a folder" in r.stderr
-    assert "To fix it, move that file away." in r.stderr
+    assert (f"warning: {corpus} is something that isn't a folder (a file, or a link to nothing) where the "
+            "Review screen needs a folder") in r.stderr
+    assert "To fix it, move it away." in r.stderr
+
+
+LABELS_TAIL = ("so the Review screen can't save its test labels for telenotify eval (your review decisions are "
+               "still saved). To fix it, ")
+
+
+@pytest.mark.parametrize("name, owner, fix", [
+    ("review-labels.jsonl", "root", " (it belongs to root), " + LABELS_TAIL + "run as root: chown {me}: {f}"),
+    ("review-labels.jsonl.lock", "root",
+     " (it belongs to root), " + LABELS_TAIL + "remove it (the screen makes a new one): rm {f}"),
+    ("review-labels.jsonl", "me", ", " + LABELS_TAIL + "run: chmod u+rw {f}"),
+])
+@needs_non_root
+def test_a_labels_or_lock_file_that_cant_be_written_is_warned_about(tmp_path, name, owner, fix):
+    """The folder is the account's, but a file in it isn't writable (made by root, say)."""
+    s = Server(tmp_path)
+    corpus = s.home / ".local" / "share" / "tele-notify-corpus"
+    corpus.mkdir(parents=True)
+    f = corpus / name
+    f.write_text("")
+    f.chmod(0o400)
+    if owner == "root":
+        _fake_owner(s, "root")
+    r = s.run()
+    assert r.returncode == 0, r.stderr
+    assert f"warning: {f} can't be read or written by {ME}" + fix.format(me=ME, f=f) in r.stderr
+
+
+@pytest.mark.parametrize("name", ["review-labels.jsonl", "review-labels.jsonl.lock"])
+def test_a_labels_or_lock_path_that_is_a_folder_or_a_dangling_link_is_warned_about(tmp_path, name):
+    s = Server(tmp_path)
+    corpus = s.home / ".local" / "share" / "tele-notify-corpus"
+    corpus.mkdir(parents=True)
+    (corpus / name).mkdir()
+    r = s.run()
+    assert f"warning: {corpus / name} is a folder, so the Review screen" in r.stderr
+    (corpus / name).rmdir()
+    (corpus / name).symlink_to(tmp_path / "nowhere")
+    r = s.run()
+    assert f"warning: {corpus / name} is a link to nothing" in r.stderr and f"rm {corpus / name}" in r.stderr
+
+
+def test_a_writable_labels_file_and_lock_are_not_warned_about(tmp_path):
+    s = Server(tmp_path)
+    corpus = s.home / ".local" / "share" / "tele-notify-corpus"
+    corpus.mkdir(parents=True)
+    (corpus / "review-labels.jsonl").write_text("")
+    (corpus / "review-labels.jsonl.lock").write_text("")
+    r = s.run()
+    assert r.returncode == 0, r.stderr
+    assert "tele-notify-corpus" not in r.stderr
 
 
 @pytest.mark.parametrize("made", ["none", "share", "corpus"])
