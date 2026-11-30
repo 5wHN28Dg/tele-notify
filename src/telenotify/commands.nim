@@ -1,7 +1,7 @@
 ## The commands that talk to Telegram: login, chats, run, review, stats.
 
 import std/[asyncdispatch, json, os, strutils, strformat, tables, times, posix, unicode]
-import config, td, session, telegram, state, listener, fetch, gather, compare, notify, instagram
+import config, td, session, telegram, state, listener, fetch, gather, compare, notify, instagram, botcontrol
 
 var stopRequested = new bool   # set by Ctrl-C or `systemctl stop` (SIGTERM)
 
@@ -203,7 +203,9 @@ proc cmdAlert*(cfg: Config, text: string, fetcher: Fetcher = nil) {.async.} =
   let err = await send(alertText(text, cfg.dryRun))
   if err != "": log "could not send the alert through your bot: " & err
 
-proc cmdRun*(cfg: Config, dryRunFlag: bool) {.async.} =
+proc cmdRun*(cfg: Config, dryRunFlag: bool, configPath = "") {.async.} =
+  ## `configPath`: config.json, read again for `undo_seconds` at each decision
+  ## made with your bot's buttons, as the screen does (#160).
   let dry = dryRunFlag or cfg.dryRun
   let st = openState(statePath(cfg, dry))
   var l: Listener
@@ -215,12 +217,14 @@ proc cmdRun*(cfg: Config, dryRunFlag: bool) {.async.} =
   let chatId = storedChatId(st, proc (): Future[int64] {.async, closure, gcsafe.} =
       if l == nil: raise newException(IOError, "Telegram isn't connected yet")
       return await l.tg.selfChat())
-  let notifier = notifierFor(cfg.notifyBotToken, chatId, botFetcher(),
-                             (proc (line: string) {.closure, gcsafe.} = echo line), st)
+  let sender = senderFor(cfg.notifyBotToken, chatId, botFetcher(),
+                         (proc (line: string) {.closure, gcsafe.} = echo line), st)
+  let notifier = if sender == nil: nil else: textOnly(sender)
   if notifier != nil:
-    outbox = newNotifyQueue(notifier, proc (line: string) {.closure, gcsafe.} =
+    let toLog = proc (line: string) {.closure, gcsafe.} =
       if l != nil: l.log line
-      else: echo line)
+      else: echo line
+    outbox = newNotifyQueue(notifier, toLog, sendMarked = sender)
     echo "notifications: through your own bot (notify_bot_token)"
   let tellAlert = loginTeller(outbox, cfg.alerts)   # alerts: false keeps them out of your bot too
   var titles = initTable[int64, string]()
@@ -304,6 +308,16 @@ proc cmdRun*(cfg: Config, dryRunFlag: bool) {.async.} =
   l = newListener(cfg, tdTelegram(s.client), st, defaultFetcher(), defaultOcr(), dry)
   l.stop = stopRequested
   l.outbox = outbox     # your private chat with your bot has your user id
+  # buttons and commands in your bot's chat (#160)
+  var control: Controller
+  if notifier != nil and cfg.botControlOn(dry):
+    let (short, poll) = controlFetchers()
+    control = newController(cfg.notifyBotToken, st, cfg, dry, short, poll,
+                            (proc (line: string) {.closure, gcsafe.} = l.log line), stopRequested)
+    control.configPath = configPath
+    l.reviewButtons = control.buttonsFor()
+    asyncCheck control.run()
+    l.log "bot buttons and commands: on, for your own account only (\"bot_control\": false turns them off)"
   # "notifications are on", once (and after another account logs in)
   if notifier != nil:
     asyncCheck announceOn(st, notifier, chatId, dry,
@@ -337,6 +351,7 @@ proc cmdRun*(cfg: Config, dryRunFlag: bool) {.async.} =
   asyncCheck saveChatList(s, st, cfg, titles, l)
   await l.worker()
   l.log "stopping"
+  if control != nil: await control.finish()
   try: st.setMeta("connection", "stopped")
   except CatchableError: discard
   await finishNotifying(l, st, sessionLost, dry, tellAlert)

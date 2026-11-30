@@ -1,7 +1,7 @@
 ## The whole bot against a fake Telegram: no account, no network.
 
 import std/[unittest, asyncdispatch, os, tables, sets, strutils, times, json, sequtils]
-import telenotify/[listener, telegram, state, config, gather, fetch, dedup, notify, instagram, summary]
+import telenotify/[listener, telegram, state, config, gather, fetch, dedup, notify, instagram, summary, botcontrol]
 import db_connector/db_sqlite
 
 notifyPaceMs = 0   # no pacing between messages to your bot here (tnotify tests it)
@@ -1156,8 +1156,31 @@ suite "notifications through your own bot (#122)":
     check sent[1].startsWith("🔎 For review") and "chat1" in sent[1] and "https://t.me/c/1/11" in sent[1]
     # the role isolated from the English around it; what to do next last (review run 2)
     check sent[0] == "✅ Published: \u2068مهندس كهرباء\u2069\nchat1\nhttps://t.me/c/1/10"
-    check sent[1] == "🔎 For review: \u2068مهندس كهرباء\u2069\nchat1\nhttps://t.me/c/1/11\n" & reviewHint
+    check sent[1] == "🔎 For review: \u2068مهندس كهرباء\u2069\n\u2068chat1\u2069\nhttps://t.me/c/1/11\n" & reviewHint
     check reviewHint == "Review: telenotify review, or the screen's Review tab (2)"
+
+  test "with bot control, a post for review comes with its Send, Match and Discard buttons (#160)":
+    let f = FakeTg()
+    let (l, st) = setup(f)
+    let plainSent = new seq[string]
+    var marked: seq[(string, string)]
+    let markedSend: Sender = proc (text, markup: string): Future[string] {.async, closure, gcsafe.} =
+      {.cast(gcsafe).}: marked.add (text, markup)
+      return ""
+    l.outbox = newNotifyQueue(recorder(plainSent), l.log, gapMs = 0, sendMarked = markedSend)
+    let api: Fetcher = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
+      return Fetched(ok: true, status: 200, body: """{"ok":true,"result":true}""")
+    let c = newController("1:t", st, l.cfg, false, api, api, l.log)
+    l.reviewButtons = c.buttonsFor()
+    waitFor l.bootstrap()
+    l.live(msg(-1, 10, good), msg(-1, 11, unclear))
+    check plainSent[].len == 1 and plainSent[0].startsWith("✅ Published")   # no buttons
+    check marked.len == 1
+    let id = st.reviewIdFor(-1, 11)
+    check id != 0
+    check marked[0][0] == "🔎 For review: \u2068مهندس كهرباء\u2069\n\u2068chat1\u2069\nhttps://t.me/c/1/11\n" & buttonsHint
+    for a in ["s:", "m:", "d:"]:
+      check (a & $id & ":" & st.getMeta(buttonKeyPrefix & $id)) in marked[0][1]
 
   test "the backlog after downtime sends one summary, then live posts notify one by one (review run 1)":
     let f = FakeTg()
@@ -1340,7 +1363,7 @@ suite "notifications through your own bot (#122)":
     waitFor l.sendApproved(afterWindow())
     waitFor l.flushNotifications()
     check sent[] == @["📥 Backlog read: 1 for review\n" & reviewHint,
-                      "🔎 For review: \u2068مهندس كهرباء\u2069\nchat1\nhttps://t.me/c/1/21\n" & reviewHint]
+                      "🔎 For review: \u2068مهندس كهرباء\u2069\n\u2068chat1\u2069\nhttps://t.me/c/1/21\n" & reviewHint]
     waitFor l.alert("still on")                         # alerts follow "alerts"
     waitFor l.flushNotifications()
     check sent[].len == 3 and sent[2].startsWith("⚠️ tele-notify: still on")

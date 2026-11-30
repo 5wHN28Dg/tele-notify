@@ -63,6 +63,9 @@ type
     log*: proc (line: string) {.closure, gcsafe.}
     notify*: Notifier               ## your own bot (#122); nil: off (or `outbox`)
     outbox*: NotifyQueue            ## sends `notify`'s messages in the background
+    reviewButtons*: proc (reviewId: int64): string {.closure, gcsafe.}
+      ## the Send, Discard and Match buttons for a review message, as the Bot
+      ## API's `reply_markup` (botcontrol.nim, #160); nil: none
     awayPublished, awayReview: int  # the backlog's posts, for one summary
     retrying: bool                  # handling a backlog read on retry (summarized too)
     downSince: int64
@@ -95,11 +98,11 @@ proc notifying(l: Listener): bool =
     l.outbox = newNotifyQueue(l.notify, proc (line: string) {.closure, gcsafe.} = l.say line)
   l.outbox != nil
 
-proc tell(l: Listener, text: string) =
+proc tell(l: Listener, text: string, markup = "") =
   ## Through your own bot, if there is one (#122): queued, sent in the
   ## background, so a slow or unreachable Bot API never holds up a post or
-  ## an alert. A failure is logged.
-  if l.notifying: l.outbox.push text
+  ## an alert. A failure is logged. `markup`: its buttons (#160).
+  if l.notifying: l.outbox.push(text, markup)
 
 proc tellWithLink(l: Listener, text: string, chat, msg: int64) =
   ## `text` and the post's link, asked from TDLib when its turn comes (at
@@ -121,11 +124,31 @@ proc flushNotifications*(l: Listener, timeoutMs = 10_000) {.async.} =
 
 const reviewHint* = "Review: telenotify review, or the screen's Review tab (2)"
   ## the last line of a review message: what to do next
+const buttonsHint* = "Decide with the buttons below, or in telenotify review or the screen's Review tab (2)"
+  ## the last line of a review message with buttons (#160)
 
-proc isolated(role: string): string =
+proc isolated*(role: string): string =
   ## A role (often Arabic) inside an English line, isolated so neither
   ## reorders the other; "a post" when there's none.
   if role == "": "a post" else: "\u2068" & role & "\u2069"
+
+proc titleLine*(title: string): string =
+  ## A chat's title as one inert, isolated line (MSG2, T7): up to its first
+  ## line break (a title can't fake a line of ours), without direction
+  ## controls or entities (`plainField`), at most 60 characters.
+  var first = title
+  for i, ch in title:
+    if ch in {'\n', '\r'}:
+      first = title[0 ..< i]
+      break
+  "\u2068" & plainField(first, 60) & "\u2069"
+
+proc reviewNotice*(role, title, link: string, hint = reviewHint): string =
+  ## The "🔎 For review" message: the role, the chat, the link, then `hint`
+  ## ("": none, as once you've decided with the buttons). The chat's title
+  ## is outside text: `titleLine`.
+  "🔎 For review: " & isolated(role) & "\n" & titleLine(title) & (if link != "": "\n" & link else: "") &
+    (if hint != "": "\n" & hint else: "")
 
 proc tellSummary(l: Listener) =
   ## One message for a backlog (at start-up, or read on retry), instead of
@@ -470,8 +493,13 @@ proc handleGroup*(l: Listener, group: seq[TgMessage]) {.async.} =
       if postLink == "": l.tellWithLink(text, m.chatId, m.id)   # a forward: its link is asked aside
       else: l.tell text & "\n" & postLink
     else:
-      l.tell "🔎 For review: " & isolated(role) & "\n" & m.chatTitle &
-             (if postLink != "": "\n" & postLink else: "") & "\n" & reviewHint
+      var markup = ""
+      if l.reviewButtons != nil:
+        try:
+          let id = l.state.reviewIdFor(m.chatId, m.id)
+          if id != 0: markup = l.reviewButtons(id)
+        except CatchableError as e: l.say "   could not add the review buttons: " & e.msg.splitLines()[0]
+      l.tell(reviewNotice(role, m.chatTitle, postLink, if markup != "": buttonsHint else: reviewHint), markup)
   let mark = case action
     of "forwarded", "linked", "summarized", "would publish": "✅"
     of "queued for review", "error, queued for review": "🤔"
