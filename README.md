@@ -108,6 +108,14 @@ telenotify stats --days:7                  # what each channel brought
 telenotify run --dry-run                   # try changes: judge everything, forward nothing
 ```
 
+The Review screen also saves each of your decisions as a test label for `telenotify eval`, in `~/.local/share/tele-notify-corpus/review-labels.jsonl`. If the bot runs on a server, copy the labels saved there to this machine with the same ssh options you push with:
+
+```bash
+telenotify labels pull telenotify@my.server -i ~/.ssh/key -o IdentitiesOnly=yes
+```
+
+It adds the server's labels to your file, one line per post: where both have a post, the later decision wins, and every other line stays as it is. It says how many were new, how many it replaced, and how many were already here. Running it again changes nothing new. Two limits: an undo made on the server isn't carried over (a label already copied here stays until you decide that post again here), and when both copies were decided in the same second, the one here is kept.
+
 Every command finds the config by itself; `--config:FILE` (or `$TELENOTIFY_CONFIG`) picks another one. The service always uses `~/.config/tele-notify/config.json`.
 
 What's different from the Python bot:

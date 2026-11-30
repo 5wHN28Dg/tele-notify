@@ -54,6 +54,55 @@ tmps=$d
 tar -xzf - -C "$d"
 
 # 1. everything that can fail; nothing installed changes here
+# The screen saves each review decision as a test label in
+# ~/.local/share/tele-notify-corpus (#158). Only a warning: the bot and the
+# decisions don't need it.
+corpus=$HOME/.local/share/tele-notify-corpus
+me=$(id -un)
+owner_of() {
+  stat -c %U "$1" 2>/dev/null || ls -ld "$1" 2>/dev/null | awk '{print $3}' || echo "another account"
+}
+labels_warn() {
+  warn "warning: $1, so the Review screen can't save its test labels for telenotify eval (your review decisions are still saved). To fix it, $2"
+}
+p=$corpus
+while [ ! -e "$p" ] && [ ! -L "$p" ] && [ "$p" != / ]; do
+  p=$(dirname "$p")
+done
+if [ ! -d "$p" ]; then
+  labels_warn "$p is something that isn't a folder (a file, or a link to nothing) where the Review screen needs a folder" "move it away."
+elif [ ! -w "$p" ] || [ ! -x "$p" ]; then
+  if [ "$p" = "$corpus" ]; then
+    what="the folder $p"
+  else
+    what="$p (where $corpus must be made)"
+  fi
+  owner=$(owner_of "$p")
+  if [ "$owner" = "$me" ]; then
+    fix="run: chmod u+rwx $p"
+  else
+    fix="run as root: chown $me: $p"
+  fi
+  labels_warn "$what isn't writable by $me (it belongs to $owner)" "$fix"
+elif [ "$p" = "$corpus" ]; then
+  # the folder is fine: the labels file and its lock in it must be too
+  for f in "$corpus/review-labels.jsonl" "$corpus/review-labels.jsonl.lock"; do
+    if [ -d "$f" ]; then
+      labels_warn "$f is a folder" "move it away."
+    elif { [ -e "$f" ] || [ -L "$f" ]; } && { [ ! -f "$f" ] || [ ! -r "$f" ] || [ ! -w "$f" ]; }; then
+      owner=$(owner_of "$f")
+      if [ ! -e "$f" ]; then
+        labels_warn "$f is a link to nothing" "remove it: rm $f"
+      elif [ "$owner" = "$me" ]; then
+        labels_warn "$f can't be read or written by $me" "run: chmod u+rw $f"
+      elif [ "${f%.lock}" != "$f" ]; then
+        labels_warn "$f can't be read or written by $me (it belongs to $owner)" "remove it (the screen makes a new one): rm $f"
+      else
+        labels_warn "$f can't be read or written by $me (it belongs to $owner)" "run as root: chown $me: $f"
+      fi
+    fi
+  done
+fi
 "$d/telenotify" --help >/dev/null || fail "the new bot does not start on this server (glibc, libssl, libsqlite3?); nothing was changed" 3
 if [ -f "$d/libtdjson.so" ]; then
   libs=$(ldd "$d/libtdjson.so") || fail "ldd cannot read the new TDLib; nothing was changed"

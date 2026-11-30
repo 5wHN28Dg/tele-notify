@@ -1,4 +1,5 @@
 import dataclasses
+import errno
 import json
 import multiprocessing
 import os
@@ -15,6 +16,7 @@ from telenotify_tui.app import TeleNotifyApp
 from telenotify_tui.postview import PostView
 from telenotify_tui.screens import dashboard_data as dd
 from telenotify_tui.screens import review as review_mod
+from telenotify_tui.screens import review_data
 from telenotify_tui.screens.review import CheckModal, ReviewPane
 from telenotify_tui.screens.review_data import labels_path, write_label
 from telenotify_tui.store import BUSY_NOTE, Review, Store
@@ -388,8 +390,169 @@ async def test_label_error_after_decision_is_a_note(paths, state, monkeypatch):
         await open_review(pilot)
         await pilot.press("s")
         await pilot.pause()
-        assert "corpus label not saved" in note(app)
+        assert "your decision is saved; only its test label" in note(app)
+        assert "invalid start byte" not in note(app)
         assert status_of(state, 11) == "to_send"
+
+
+# ------------------------------------------- a label that can't be saved, in plain words (#158)
+
+needs_non_root = pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+
+
+@needs_non_root
+async def test_a_label_folder_that_cant_be_made_says_so_plainly(paths, state, tmp_path, monkeypatch):
+    """As on the server: ~/.local/share can't be written, so the corpus folder can't be made."""
+    share = Path.home() / ".local" / "share"
+    share.mkdir(parents=True)
+    share.chmod(0o555)
+    monkeypatch.delenv("TELENOTIFY_LABELS")
+    try:
+        app = TeleNotifyApp(paths, refresh_seconds=0)
+        async with app.run_test(size=(200, 40)) as pilot:
+            await open_review(pilot)
+            await pilot.press("d")
+            await pilot.pause()
+            text = note(app)
+    finally:
+        share.chmod(0o755)
+    assert status_of(state, 11) == "discarded"          # the decision is saved
+    assert ("#11: your decision is saved; only its test label (for telenotify eval) couldn't be saved in "
+            "~/.local/share (no permission to write there). Give yourself write permission to that folder, "
+            "then press u on it in History and decide again to keep its label.") in text
+    assert "Errno" not in text and "Permission denied" not in text
+
+
+def test_a_folder_owned_by_someone_else_gets_the_chown_command(tmp_path, monkeypatch):
+    folder = Path.home() / ".local" / "share"
+    monkeypatch.setattr(review_data, "_owner", lambda _f: 0)
+    monkeypatch.setattr(review_data.os, "getuid", lambda: 4242)
+    monkeypatch.setattr(review_data, "_account", lambda uid: {0: "root", 4242: "telenotify"}[uid])
+    e = PermissionError(errno.EACCES, "Permission denied", str(folder / "tele-notify-corpus"))
+    text = review_data.label_not_saved(e, "discarded", "u")
+    assert ("couldn't be saved in ~/.local/share (no permission to write there). That folder belongs to "
+            f"root: as root, run chown telenotify: {folder}, then press u on it in History") in text
+
+
+@needs_non_root
+async def test_an_approval_whose_label_cant_be_saved_says_the_label_is_lost(paths, state, monkeypatch):
+    """An approval is sent long before a folder is fixed, so undoing it to label it again can't work:
+    the note says this label is lost and the next ones are kept once the folder is fixed."""
+    share = Path.home() / ".local" / "share"
+    share.mkdir(parents=True)
+    share.chmod(0o555)
+    monkeypatch.delenv("TELENOTIFY_LABELS")
+    try:
+        app = TeleNotifyApp(paths, refresh_seconds=0)
+        async with app.run_test(size=(240, 40)) as pilot:
+            await open_review(pilot)
+            await pilot.press("s")
+            await pilot.pause()
+            text = note(app)
+    finally:
+        share.chmod(0o755)
+    assert status_of(state, 11) == "to_send"
+    assert ("#11: your decision is saved; only its test label (for telenotify eval) couldn't be saved in "
+            "~/.local/share (no permission to write there), so this post's label is lost. Give yourself write "
+            "permission to that folder; then the labels of the next ones are kept.") in text
+    assert "decide again" not in text
+
+
+@pytest.mark.parametrize("decision", ["discarded", "kept"])
+def test_a_discard_or_a_match_can_be_labelled_again_from_history(labels, decision):
+    e = OSError(errno.ENOSPC, "No space left on device", str(labels.parent / ".review-labels.x.tmp"))
+    assert review_data.label_not_saved(e, decision, "u").endswith(
+        "Free some space, then press u on it in History and decide again to keep its label.")
+
+
+@needs_non_root
+@pytest.mark.parametrize("name, owner, todo", [
+    ("review-labels.jsonl.lock", "root", "That file belongs to root: remove it (rm {f}); the screen makes a new one"),
+    ("review-labels.jsonl.lock", "me", "Run chmod u+rw {f}"),
+    ("review-labels.jsonl", "root", "That file belongs to root: as root, run chown me: {f}"),
+    ("review-labels.jsonl", "me", "Run chmod u+rw {f}"),
+])
+def test_a_lock_or_labels_file_that_refuses_is_named_not_its_folder(labels, monkeypatch, name, owner, todo):
+    """The folder is ours; the file in it isn't writable (made by root, say): the advice is for the file."""
+    labels.parent.mkdir(parents=True)
+    labels.write_text("")
+    f = labels.parent / name
+    f.write_text("")
+    f.chmod(0o000)
+    monkeypatch.setattr(review_data, "_owner", lambda p: 0 if owner == "root" and p == f else 4242)
+    monkeypatch.setattr(review_data.os, "getuid", lambda: 4242)
+    monkeypatch.setattr(review_data, "_account", lambda uid: {0: "root", 4242: "me"}[uid])
+    try:
+        with pytest.raises(OSError) as e:
+            write_label(review(11), "discarded", labels)
+    finally:
+        f.chmod(0o600)
+    text = review_data.label_not_saved(e.value, "discarded", "u")
+    assert f"couldn't be saved: {f} can't be read or written by me. {todo.format(f=f)}, then press u" in text
+
+
+def test_a_labels_file_that_is_a_folder_is_named(labels):
+    labels.mkdir(parents=True)
+    with pytest.raises(OSError) as e:
+        write_label(review(11), "discarded", labels)
+    text = review_data.label_not_saved(e.value, "discarded", "u")
+    assert f"couldn't be saved: {labels} is a folder. Remove or rename the folder {labels}, then" in text
+
+
+@pytest.mark.parametrize("how", ["file", "dangling link", "file further up"])
+def test_what_is_in_the_way_of_a_folder_is_named(tmp_path, how):
+    """EEXIST (the corpus folder's name is taken) and ENOTDIR (a file further up): the exact thing."""
+    corpus = tmp_path / "share" / "corpus"
+    corpus.parent.mkdir()
+    if how == "file":
+        corpus.write_text("x")
+        thing, path = corpus, corpus / "review-labels.jsonl"
+    elif how == "dangling link":
+        corpus.symlink_to(tmp_path / "nowhere")
+        thing, path = corpus, corpus / "review-labels.jsonl"
+    else:
+        corpus.write_text("x")
+        thing, path = corpus, corpus / "deep" / "review-labels.jsonl"
+    with pytest.raises(OSError) as e:
+        write_label(review(11), "discarded", path)
+    text = review_data.label_not_saved(e.value, "discarded", "u")
+    assert (f"couldn't be saved in {thing.parent} ({thing} is something that isn't a folder: a file, or a link "
+            f"to nothing). Remove or rename {thing}, then press u") in text
+
+
+@pytest.mark.parametrize("code, why, todo", [
+    (errno.EROFS, "the disk is read-only", "Make that disk writable"),
+    (errno.ENOSPC, "the disk is full", "Free some space"),
+    (errno.ENOENT, "its folder is missing", "Create that folder"),
+    (errno.EIO, "the system refused", "Check that file"),
+])
+def test_common_errors_are_said_plainly(labels, code, why, todo):
+    e = OSError(code, os.strerror(code), str(labels.parent / ".review-labels.x.tmp"))
+    text = review_data.label_not_saved(e, "discarded", "Undo")
+    assert text == (f"your decision is saved; only its test label (for telenotify eval) couldn't be saved in "
+                    f"{labels.parent} ({why}). {todo}, then press Undo on it in History and decide again to "
+                    "keep its label.")
+    assert os.strerror(code) not in text
+
+
+async def test_a_label_that_cant_be_removed_says_so_plainly(paths, state, labels, monkeypatch):
+    def broken(*_a, **_k):
+        raise PermissionError(errno.EACCES, "Permission denied", str(labels.parent / ".review-labels.x.tmp"))
+
+    monkeypatch.setattr(review_mod, "remove_label", broken)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(200, 40)) as pilot:
+        await open_review(pilot)
+        await pilot.press("d")
+        await pilot.pause()
+        await pilot.press("u")
+        await pilot.pause()
+        text = note(app)
+    assert status_of(state, 11) == "pending"
+    assert (f"#11 is back in the queue, but its old test label (for telenotify eval) couldn't be taken out in "
+            f"{labels.parent} (no permission to write there). Give yourself write permission to that folder; "
+            "deciding it again replaces that label.") in text
+    assert "Permission denied" not in text and "Errno" not in text
 
 
 def _write_many(path: Path, start: int) -> None:
@@ -1105,7 +1268,7 @@ async def test_a_bot_still_reading_its_backlog_isnt_sending_yet(paths, state):
 
 
 async def test_a_label_error_stays_and_the_post_doesnt_move(paths, state, now, monkeypatch, tmp_path):
-    """N8: at 80 x 24 the note keeps its height with "corpus label not saved" in it, until a key press."""
+    """N8: at 80 x 24 the note keeps its height with the label's problem in it, until a key press."""
     blocker = tmp_path / "not-a-folder"
     blocker.write_text("x")
     monkeypatch.setenv("TELENOTIFY_LABELS", str(blocker / "deep" / "review-labels.jsonl"))
@@ -1118,16 +1281,17 @@ async def test_a_label_error_stays_and_the_post_doesnt_move(paths, state, now, m
         await pilot.pause()
         split = app.query_one("#review-split")
         y = split.region.y
-        assert "corpus label not saved" in note(app)
+        assert "only its test label (for telenotify eval) couldn't be saved" in note(app)
+        assert "is something that isn't a folder" in note(app)
         for change in ({"send_after": int(time.time()) - 1}, {"status": "sending"}, {"status": "sent"}):
             set_row(state, 11, **change)
             pane._countdown()
             await pilot.pause()
             assert split.region.y == y, (change, note(app))
-            assert "corpus label not saved" in note(app)
+            assert "only its test label (for telenotify eval) couldn't be saved" in note(app)
         await pilot.press("space")
         await pilot.pause()
-        assert "corpus label not saved" not in note(app)
+        assert "only its test label (for telenotify eval) couldn't be saved" not in note(app)
 
 
 # ------------------------------------------------- review run 3
@@ -1290,7 +1454,7 @@ async def test_a_failed_send_beside_a_label_error_never_moves_the_post(paths, st
     the tallest thing the note can say, a line taller than with 60 unbroken characters (what was
     measured before): every screen width around those."""
     def no_label(review, decision):
-        raise OSError("No space left on device")
+        raise OSError(errno.ENOSPC, "No space left on device")
     monkeypatch.setattr(review_mod, "write_label", no_label)
     why = "; could not send: Message has protected content and can't be forwarded (400)"
     add_pending(state, 90, "the next post", now - 5)
@@ -1313,7 +1477,8 @@ async def test_a_failed_send_beside_a_label_error_never_moves_the_post(paths, st
             db.close()
             pane._countdown()
             await pilot.pause()
-            assert "source doesn't allow forwarding" in note(app) and "No space left on device" in note(app)
+            assert "source doesn't allow forwarding" in note(app) and "(the disk is full)" in note(app)
+            assert "No space left on device" not in note(app)
             if app.query_one("#review-split").region.y != y:
                 moved.append(width)
     assert {87, 88} <= note_widths                    # the widths where it matters were reached

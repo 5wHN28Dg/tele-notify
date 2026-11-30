@@ -48,7 +48,14 @@ from ..postview import PostView, copy_post
 from ..rtl import Block, visual
 from ..store import BUSY_NOTE, Review, is_busy, unreadable_note
 from . import settings_data as sd
-from .review_data import UNDOABLE, history, remove_label, write_label
+from .review_data import (
+    UNDOABLE,
+    history,
+    label_not_removed,
+    label_not_saved,
+    remove_label,
+    write_label,
+)
 
 DECISION_KEYS = ("send", "keep", "discard", "next", "open_link", "check")
 UI_TIMEOUT = 1.0   # seconds to wait for the bot's lock: these reads and writes run on the UI thread
@@ -868,7 +875,8 @@ class ReviewPane(Vertical, can_focus=True):  # focusable so the keys work even w
             try:
                 write_label(r, status)
             except (OSError, ValueError) as e:
-                self._action_note = (f"#{r.msg_id}: corpus label not saved ({e})", "warn")
+                self.log.warning(f"corpus label for #{r.msg_id} not saved: {e!r}")
+                self._action_note = (f"#{r.msg_id}: {label_not_saved(e, status, self._undo_key())}", "warn")
             self._last_now = now
             if status == "to_send":
                 self._decided_note = self._approved_note(r, now.send_after if now else None)
@@ -927,7 +935,8 @@ class ReviewPane(Vertical, can_focus=True):  # focusable so the keys work even w
         try:
             remove_label(r)
         except (OSError, ValueError) as e:
-            label_note = f" (its corpus label couldn't be removed: {e})"
+            self.log.warning(f"corpus label for #{r.msg_id} not removed: {e!r}")
+            label_note = f", {label_not_removed(e)}"
         self._action_note = (f"#{r.msg_id} is back in the queue{label_note}", "warn" if label_note else "good")
         self._refresh_note()
         self.reload()

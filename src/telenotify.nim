@@ -35,11 +35,17 @@
 ##       Keep TEXT as an alert for the terminal screen and send it through
 ##       your own bot (used by the nightly self-update).
 ##
+##   telenotify labels pull USER@HOST [ssh options...]
+##       Copy the review labels the terminal screen saved on a server (over
+##       ssh, with the options given) into this machine's labels file
+##       ($TELENOTIFY_LABELS, else ~/.local/share/tele-notify-corpus/
+##       review-labels.jsonl), one line per post, the later decision winning.
+##
 ##   Dry runs keep their own state (state-dryrun.sqlite3); add --dry-run to
 ##   review or stats to look at it.
 
 import std/[parseopt, json, strutils, strformat, tables, os, math, asyncdispatch]
-import telenotify/[config, classify, normalize, gather, fetch, boards, commands, instagram]
+import telenotify/[config, classify, normalize, gather, fetch, boards, commands, instagram, labels]
 
 const usage = """
 usage:
@@ -51,6 +57,7 @@ usage:
   telenotify stats [--config:FILE] [--days:N] [--dry-run]
   telenotify compare [--config:FILE] [--days:N]
   telenotify alert [--config:FILE] TEXT
+  telenotify labels pull USER@HOST [ssh options...]
 
 Without --config, the config is $TELENOTIFY_CONFIG, else ~/.config/tele-notify/config.json,
 else ./config.json.
@@ -125,6 +132,10 @@ proc cmdEval(cfg: Config, path, show, outPath: string) =
     echo &"true matches published: {tp}/{trueAll}, sent to review: {counts.getOrDefault(\"TRUE -> review\")}, lost: {counts.getOrDefault(\"TRUE -> reject\")}"
 
 proc main() =
+  # labels pull passes the rest on to ssh as it is, and needs no config
+  let params = commandLineParams()
+  if params.len > 0 and params[0] == "labels":
+    quit cmdLabels(params[1 .. ^1])
   var cmd, configPath, show, outPath, arg = ""
   var images, buttons: seq[string]
   var scrape = true

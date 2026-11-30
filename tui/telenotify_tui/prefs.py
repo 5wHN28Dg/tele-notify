@@ -80,6 +80,12 @@ _WHY = {
 }
 
 
+def why_not_written(error: OSError) -> tuple[str, str]:
+    """Why a file couldn't be written, and what to do about it, in plain words: its errno mapped
+    (no permission, folder missing, read-only or full disk, ...), else that the system refused."""
+    return _WHY.get(error.errno or 0, ("the system refused", "Check that file"))
+
+
 def shown_path(path: Path) -> str:
     """`path` as the screen names it: under the home folder, starting with ~."""
     home = Path.home()
@@ -93,7 +99,7 @@ def not_saved(config: Path, on: bool, error: OSError) -> str:
     """What to say when the letter-keys switch couldn't be kept: what happened, what it means and
     what to do, naming what failed (save() puts it in error.filename: the file, or the folder it
     goes in when no file could be made there); the raw error is logged, not shown."""
-    why, todo = _WHY.get(error.errno or 0, ("the system refused", "Check that file"))
+    why, todo = why_not_written(error)
     failed = Path(error.filename) if error.filename else path_for(config)
     where = "to" if failed.name == FILE_NAME else "in"
     return (f"Letter keys: {'on' if on else 'off'} for now, but couldn't save that {where} "
