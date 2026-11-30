@@ -418,6 +418,19 @@ const unknownProblem* = "unknown error"   ## a failure with no message
 const leads = ["could not send", "error", "not posted"]
   ## a reason part's lead-in ("error: …"): a count goes right after it
 
+proc stripClosing(s: string): string =
+  ## `s` trimmed, without closing ";" or single "." (".." stays), with the
+  ## spaces around them, until none is left: "x. ;" is "x". One backward
+  ## scan, so a part with 40 000 closing ";" costs no more than its length.
+  var a = 0
+  while a < s.len and s[a] in Whitespace: inc a
+  var b = s.len                         # the end, exclusive
+  while true:
+    while b > a and s[b - 1] in Whitespace: dec b
+    if b > a and (s[b - 1] == ';' or (s[b - 1] == '.' and not (b - 2 >= a and s[b - 2] == '.'))): dec b
+    else: break
+  s[a ..< b]
+
 proc problemText*(msg: string): string =
   ## A failure's message as one reason part: its first line (a debug build
   ## adds an async traceback), with "; " (which separates the parts)
@@ -431,8 +444,7 @@ proc problemText*(msg: string): string =
   let lines = (if i >= 0: msg[0 ..< i] else: msg).strip.splitLines
   result = (if lines.len > 0: lines[0].strip else: "").replace("; ", ", ")
   # a closing ";" too: a count after it, "x; (2 tries)", would read as a new part
-  while result.endsWith(";") or (result.endsWith(".") and not result.endsWith("..")):
-    result = result[0 ..< ^1].strip
+  result = stripClosing(result)
   if result == "": result = unknownProblem
   for lead in leads:
     if result == lead & ":": result = lead & ": " & unknownProblem
@@ -447,31 +459,34 @@ proc parseTries(words: string): int =
   except ValueError: discard
   -1
 
-proc splitCount(part: string): tuple[base: string, tries: int] =
-  ## A part with its count taken out: "error (3 tries): x" -> ("error: x",
-  ## 3); "x (3 tries)" -> ("x", 3); no count -> (part, -1).
-  result = (part, -1)
+proc splitCount(part: string): seq[tuple[base: string, tries: int]] =
+  ## Each way to read a count in a part, with the count taken out: after
+  ## its lead-in, "error (3 tries): x" -> ("error: x", 3), and at the end,
+  ## "x (3 tries)" -> ("x", 3). A part can have both: a held-back problem
+  ## shaped like a counted lead-in, "error (2 tries):", gets its own count
+  ## at the end, "error (2 tries): (2 tries)", so the caller tries each
+  ## reading rather than trusting the first (#146). No count -> none.
   for lead in leads:
     if part.startsWith(lead & " ("):
       let close = part.find("): ", lead.len)
       if close > 0:
         let n = parseTries(part[lead.len + 2 ..< close])
-        if n >= 0: return (lead & ": " & part[close + 3 .. ^1], n)
+        if n >= 0: result.add (lead & ": " & part[close + 3 .. ^1], n)
   if not part.endsWith(")"): return
   let open = part.rfind(" (")
   if open < 0: return
   let n = parseTries(part[open + 2 ..< part.len - 1])
-  if n >= 0: result = (part[0 ..< open], n)
+  if n >= 0: result.add (part[0 ..< open], n)
 
 proc comparable*(base: string): string =
-  ## A stored part, trimmed, as it's compared: without one closing single
-  ## "." (older rows have one; ".." stays), and with "unknown error" after
-  ## a lead-in with nothing after it (an older bot wrote "error: " for no
-  ## message). A part that's empty, or one "." (with any spaces around
+  ## A stored part, trimmed, as it's compared: without closing single "."
+  ## or ";" (older rows have them; ".." stays), stripped until none is
+  ## left as `problemText` does (so an older "x;" is "x", #146), and with
+  ## "unknown error" after a lead-in with nothing after it (an older bot
+  ## wrote "error: " for no message). A part that's empty, or one "." (with any spaces around
   ## it), is "", which never matches. `problemText`'s output is always left
   ## as it is.
-  result = base.strip
-  if result.endsWith(".") and not result.endsWith(".."): result = result[0 ..< ^1].strip
+  result = stripClosing(base)
   for lead in leads:
     if result == lead & ":": return lead & ": " & unknownProblem
   # an empty part, or one ".", stays "": it's no reason, and never folds
@@ -502,12 +517,20 @@ proc withProblem*(reasons, problem: string, heldBack = false): string =
   var total = 0
   var kept: seq[string]
   for part in parts:
-    # the whole part first: the problem itself may end in something count-like
-    var (base, tries) = (part.comparable, -1)
-    if base notin forms:
-      (base, tries) = splitCount(part)
-      base = base.comparable
-    if base != "" and base in forms:
+    # the whole part first: the problem itself may end in something count-like;
+    # then each reading of a count in it, as the problem may look like a count too.
+    # A known limit, unreachable today (only the bot's own constants are held
+    # back, and none starts like this): a problem whose own text starts with a
+    # counted lead-in, "error (N tries): …", reads the same as a counted part of
+    # a shorter problem, so a part can't always say which it is (the whole part
+    # is read first, then the lead-in count, then the closing one; #162 review).
+    var (base, tries) = ("", -1)
+    for (b, n) in @[(part, -1)] & splitCount(part):
+      let c = b.comparable
+      if c != "" and c in forms:
+        (base, tries) = (c, n)
+        break
+    if base != "":
       total += (if tries >= 0: tries else: 1)
       if first < 0:
         first = kept.len
