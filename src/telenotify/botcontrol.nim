@@ -18,7 +18,10 @@
 ##   message is followed for an hour, and while its post is being sent
 ##   (`review_undo:<id>` in meta, so across a restart too): when the bot
 ##   claims or sends the post, a send fails, or the screen undoes it, the
-##   message is edited to match; a failed edit is tried again. A press on a post already decided
+##   message is edited to match. An edit that fails for now (a timeout, a
+##   5xx, a 429) is tried again by the next tick, within that hour; one
+##   Telegram will never take (a 4xx: the message is gone, can't be edited,
+##   or the bot was blocked) ends the follow. A press on a post already decided
 ##   (twice, or elsewhere) is answered "already decided", and the message
 ##   shows what it is now.
 ## * **Commands.** /status (running and connected, dry run or real, the
@@ -314,26 +317,66 @@ proc keepOpen(c: Controller, o: OpenUndo) =
   except CatchableError as e: c.say "   (bot: " & e.msg.splitLines()[0] & ")"
 
 proc loadOpen*(c: Controller) =
-  ## At start-up: the review messages the last run was following. Never raises.
-  try:
-    for key in c.st.metaKeys(openKeyPrefix):
+  ## At start-up: the review messages the last run was following. A damaged
+  ## row is logged and removed; one that can't be removed doesn't stop the
+  ## rest. Never raises.
+  var keys: seq[string]
+  try: keys = c.st.metaKeys(openKeyPrefix)
+  except CatchableError as e:
+    c.say "   (bot: could not read the followed messages: " & e.msg.splitLines()[0] & ")"
+    return
+  for key in keys:
+    try:
       let parts = c.st.getMeta(key).split(':')
-      if parts.len != 5:
+      var o: OpenUndo
+      var ok = parts.len == 5
+      if ok:
+        try:
+          o = OpenUndo(review: parseBiggestInt(key[openKeyPrefix.len .. ^1]),
+                       chat: parseBiggestInt(parts[0]), message: parseBiggestInt(parts[1]),
+                       decision: parts[2], since: parseBiggestInt(parts[3]), shownDue: parts[4] == "1")
+        except ValueError: ok = false
+      if ok: c.open.add o
+      else:
         c.say "   (bot: a damaged followed-message row was skipped: " & key & ")"
         c.st.deleteMeta(key)
-        continue
-      try:
-        c.open.add OpenUndo(review: parseBiggestInt(key[openKeyPrefix.len .. ^1]),
-                            chat: parseBiggestInt(parts[0]), message: parseBiggestInt(parts[1]),
-                            decision: parts[2], since: parseBiggestInt(parts[3]), shownDue: parts[4] == "1")
-      except CatchableError: c.st.deleteMeta(key)
-  except CatchableError as e: c.say "   (bot: could not read the followed messages: " & e.msg.splitLines()[0] & ")"
+    except CatchableError as e:
+      c.say "   (bot: could not read or remove the followed-message row " & key & ": " &
+            e.msg.splitLines()[0] & ")"
 
 proc toast(decision: string, dryRun: bool): string =
   case decision
   of "to_send": (if dryRun: "Approved (dry run: never sent)" else: "Approved")
   of "kept": "Kept as a match, not sent"
   else: "Discarded"
+
+proc permanent(r: Fetched): bool =
+  ## An edit Telegram will never take: a 4xx other than 429 (the message is
+  ## gone or can't be edited, the bot was blocked, the token revoked).
+  r.status in 400 .. 499 and r.status != 429
+
+proc waitAfter429(c: Controller, r: Fetched) =
+  ## After a 429 on an edit: no followed message is edited before Telegram's
+  ## wait is over, counted from when the answer came.
+  if r.status == 429: c.editsPausedUntil = c.now() + retryAfterMs(r, maxBackoffMs) div 1000
+
+proc pressEdit(c: Controller, chat, message, review: int64, look: tuple[text, markup: string],
+               since: int64) {.async.} =
+  ## The edit after a press. If it fails for now, the message is followed
+  ## with an unknown look (decision ""), so the next tick shows it again;
+  ## if it can never work, the follow ends.
+  let sent = await c.editChecked(chat, message, look)
+  if sent.ok: return
+  c.waitAfter429(sent)
+  if sent.permanent:
+    c.forget(review)
+    return
+  var mine = true
+  for o in c.open:
+    if o.review == review and o.since != since: mine = false   # a later press follows it now
+  if mine:
+    c.forget(review)
+    c.keepOpen OpenUndo(chat: chat, message: message, review: review, decision: "", since: since)
 
 proc decide(c: Controller, queryId: string, chat, message: int64, p: Press, r: Review) {.async.} =
   if not c.st.decideReview(p.id, p.decision, undoSeconds = c.undoSeconds()):
@@ -352,7 +395,7 @@ proc decide(c: Controller, queryId: string, chat, message: int64, p: Press, r: R
   c.forget(p.id)
   c.keepOpen OpenUndo(chat: chat, message: message, review: p.id, decision: p.decision, since: now.decidedAt)
   await c.answer(queryId, toast(p.decision, c.dryRun) & note)
-  await c.edit(chat, message, look)
+  await c.pressEdit(chat, message, p.id, look, now.decidedAt)
 
 proc undo(c: Controller, queryId: string, chat, message: int64, p: Press, r: Review) {.async.} =
   if r.status != p.decision:
@@ -376,7 +419,7 @@ proc undo(c: Controller, queryId: string, chat, message: int64, p: Press, r: Rev
   c.say &"🔘 {r.chatTitle} #{r.msgId}: back in the review queue (Undo in your bot)"
   let (_, now) = c.st.reviewById(p.id)
   await c.answer(queryId, "Back in the review queue" & note)
-  await c.edit(chat, message, c.render(now))
+  await c.pressEdit(chat, message, p.id, c.render(now), c.now())
 
 proc ignore(c: Controller) =
   ## Someone else: no answer, and only a count in the log (1, 2, 4, 8 ...).
@@ -415,8 +458,10 @@ proc tick*(c: Controller) {.async.} =
   ## (the bot claimed or sent the post, a send failed, the screen undid it),
   ## and once when an approval's window closes. Each row is read again just
   ## before its edit. A message is followed for an hour after its decision,
-  ## and longer while its post is being sent; an edit that fails is tried
-  ## again at the next tick (after a 429, once Telegram's wait is over).
+  ## and longer while its post is being sent. An edit that fails for now is
+  ## tried again at the next tick (after a 429, once Telegram's wait is
+  ## over), within that hour; one Telegram will never take (a 4xx: the
+  ## message is gone or can't be edited, the bot was blocked) ends the follow.
   let at = c.now()
   var todo: seq[(OpenUndo, Review)]
   var keep: seq[OpenUndo]
@@ -424,10 +469,13 @@ proc tick*(c: Controller) {.async.} =
   for o in c.open:
     var (found, r) = (false, Review())
     try: (found, r) = c.st.reviewById(o.review)
-    except CatchableError: discard
+    except CatchableError:
+      keep.add o                             # can't tell now: try again next tick
+      continue
     if not found: drops.add o.review
+    elif at - o.since > followSeconds and o.decision != "sending" and r.status != "sending":
+      drops.add o.review                     # the hour is over, failed edits included
     elif r.status != o.decision: todo.add (o, r)
-    elif at - o.since > followSeconds and r.status != "sending": drops.add o.review
     elif o.decision == "to_send" and not o.shownDue and at >= c.windowEnd(r): todo.add (o, r)
     else: keep.add o
   c.open = keep
@@ -436,27 +484,32 @@ proc tick*(c: Controller) {.async.} =
     try:
       discard before
       if c.following(o.review): continue     # a press meanwhile follows it afresh
-      if at < c.editsPausedUntil:            # Telegram asked to wait: next tick
+      if c.now() < c.editsPausedUntil:       # Telegram asked to wait: next tick
         c.keepOpen o
         continue
       # read again: an earlier edit's wait may have let the row change since `before`
-      let (found, r) = c.st.reviewById(o.review)
+      var (found, r) = (false, Review())
+      try: (found, r) = c.st.reviewById(o.review)
+      except CatchableError:
+        c.keepOpen o                         # can't tell now: try again next tick
+        continue
       if not found:
         c.forget(o.review)
         continue
       let sent = await c.editChecked(o.chat, o.message, c.render(r))
-      if c.following(o.review): continue     # decided again during the edit
-      if not sent.ok:
-        if sent.status == 429: c.editsPausedUntil = at + retryAfterMs(sent, maxBackoffMs) div 1000
-        c.keepOpen o                         # shown as before: tried again next tick
-        continue
-      var n = o
-      n.decision = r.status
-      if r.decidedAt != 0: n.since = r.decidedAt
-      n.shownDue = r.status == "to_send" and at >= c.windowEnd(r)
-      if r.status == "sending" or (r.status != "sent" and at - n.since <= followSeconds): c.keepOpen n
-      else: c.forget(o.review)
-      await sleepAsync(editGapMs)            # a little pacing between edits
+      if c.following(o.review): discard      # decided again during the edit
+      elif not sent.ok:
+        c.waitAfter429(sent)
+        if sent.permanent: c.forget(o.review)   # Telegram will never take it
+        else: c.keepOpen o                   # shown as before: tried again next tick
+      else:
+        var n = o
+        n.decision = r.status
+        if r.decidedAt != 0: n.since = r.decidedAt
+        n.shownDue = r.status == "to_send" and at >= c.windowEnd(r)
+        if r.status == "sending" or (r.status != "sent" and at - n.since <= followSeconds): c.keepOpen n
+        else: c.forget(o.review)
+      await sleepAsync(editGapMs)            # a little pacing between edits, failed ones too
     except CatchableError as e: c.say "   (bot: " & e.msg.splitLines()[0] & ")"
 
 proc openUndos*(c: Controller): int = c.open.len

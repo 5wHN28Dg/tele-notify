@@ -13,6 +13,7 @@ type FakeApi = ref object
   polls: seq[Fetched]                            # answers to give getUpdates first
   menuFails: bool                                # setMyCommands answers 400
   onEdit: proc () {.closure, gcsafe.}            # called at each editMessageText
+  editFails: Fetched                             # when its status isn't 0: every edit's answer
 
 proc params(url: string): Table[string, string] =
   for (k, v) in decodeQuery(parseUri(url).query): result[k] = v
@@ -43,6 +44,7 @@ proc fetcher(f: FakeApi): Fetcher =
       if meth == "setMyCommands" and f.menuFails:
         return Fetched(ok: false, status: 400, error: "HTTP 400", body: """{"ok":false,"description":"Bad Request"}""")
       if meth == "editMessageText" and f.onEdit != nil: f.onEdit()
+      if meth == "editMessageText" and f.editFails.status != 0: return f.editFails
       return Fetched(ok: true, status: 200, body: """{"ok":true,"result":true}""")
 
 proc named(f: FakeApi, meth: string): seq[Table[string, string]] =
@@ -706,31 +708,6 @@ suite "bot control: followed messages and odd updates (#166 adversarial review)"
     waitFor r.c.tick()
     check "Sent to your channel." in r.lastEdit["text"]
 
-  test "an edit refused with 429 is tried again later":
-    let r = rig()
-    let a = r.review(1)
-    r.press("s", a)
-    check r.st.claimReview(a, r.at + 31)
-    var fails = true
-    let inner = r.f.fetcher
-    let f429: Fetcher = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
-      {.cast(gcsafe).}:
-        if "editMessageText" in url and fails:
-          discard await inner(url)
-          return Fetched(ok: false, status: 429, error: "HTTP 429",
-                         body: """{"ok":false,"description":"Too Many Requests: retry after 3","parameters":{"retry_after":3}}""")
-        return await inner(url)
-    let c2 = newController("123:SECRET", r.st, r.cfg, false, f429, f429,
-                           proc (line: string) {.closure, gcsafe.} = discard)
-    c2.now = r.c.now                  # the rig's clock, which the test moves past retry_after
-    c2.loadOpen()
-    waitFor c2.tick()                                       # 429
-    fails = false
-    let edits = r.f.named("editMessageText").len
-    r.clock[] += 5
-    waitFor c2.tick()
-    check r.f.named("editMessageText").len > edits
-
   test "a re-decision during tick's edit doesn't leave a stale duplicate follow":
     let r = rig()
     let a = r.review(1)
@@ -785,9 +762,6 @@ suite "bot control: followed messages and odd updates (#166 adversarial review)"
     for i in 0 ..< 100: first.add r.f.updates[i]
     r.f.polls.add Fetched(ok: true, status: 200, body: $(%*{"ok": true, "result": first}))
     # stop after 60 handled
-    var handled = 0
-    r.f.onEdit = nil
-    discard handled
     let stopAt = 60
     let c = r.c
     let inner = r.f.fetcher
@@ -863,12 +837,186 @@ suite "bot control: followed messages and odd updates (#166 adversarial review)"
       {.cast(gcsafe).}:
         if not once:
           once = true
+          sleep(1100)               # the second decision lands in a later second than the first
           r.press("us", a)          # Undo, then Send again, while tick waits on this very edit
           r.press("s", a)
+    let first = r.st.reviewById(a).review.decidedAt
     waitFor r.c.tick()
     check r.c.openUndos == 1
     let since = r.st.reviewById(a).review.decidedAt
+    check since > first
     check r.st.getMeta(openKeyPrefix & $a).split(':')[3] == $since
+
+suite "bot control: edits that fail (#166 blind review of 30865fd)":
+  proc refused(status: int, description: string): Fetched =
+    Fetched(ok: false, status: status, error: "HTTP " & $status,
+            body: $(%*{"ok": false, "description": description}))
+
+  test "an edit Telegram will never take ends the follow, also across a restart (the probe)":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    var edits = 0
+    let inner = r.f.fetcher
+    let gone: Fetcher = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        if "editMessageText" in url:
+          inc edits
+          return refused(400, "Bad Request: message to edit not found")
+        return await inner(url)
+    let c2 = newController("123:SECRET", r.st, r.cfg, false, gone, gone,
+                           proc (line: string) {.closure, gcsafe.} = discard)
+    c2.now = r.c.now
+    c2.loadOpen()
+    for i in 1 .. 10:
+      waitFor c2.tick()
+      r.clock[] += 3600
+    check r.st.decideReview(a, "sent", fromStatus = "sending")
+    for i in 1 .. 10:
+      waitFor c2.tick()
+      r.clock[] += 86400
+    check c2.openUndos == 0 and edits == 1
+    check r.st.getMeta(openKeyPrefix & $a) == ""
+    let c3 = newController("123:SECRET", r.st, r.cfg, false, gone, gone,
+                           proc (line: string) {.closure, gcsafe.} = discard)
+    c3.loadOpen()
+    check c3.openUndos == 0
+
+  test "403 (bot blocked) and \"message can't be edited\" end the follow; a 5xx is tried again":
+    for answer in [refused(403, "Forbidden: bot was blocked by the user"),
+                   refused(400, "Bad Request: message can't be edited"),
+                   refused(401, "Unauthorized")]:
+      let r = rig()
+      let a = r.review(1)
+      r.press("s", a)
+      check r.st.claimReview(a, r.at + 31)
+      r.f.editFails = answer
+      waitFor r.c.tick()
+      check r.c.openUndos == 0
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    r.f.editFails = refused(502, "Bad Gateway")
+    waitFor r.c.tick()
+    check r.c.openUndos == 1
+    r.f.editFails = Fetched()
+    waitFor r.c.tick()
+    check "being sent to your channel now" in r.lastEdit["text"]
+
+  test "an edit that keeps failing for now stops at the hour, unless the post is being sent":
+    let r = rig()
+    let d = r.review(1)
+    r.press("d", d)
+    check r.st.undoReview(d, "discarded")          # the screen: the message should show it
+    r.f.editFails = refused(502, "Bad Gateway")
+    let calls = r.f.named("editMessageText").len
+    for i in 1 .. 4:
+      waitFor r.c.tick()
+      r.clock[] += 1800
+    check r.c.openUndos == 0
+    check r.f.named("editMessageText").len - calls == 3     # tried at 0, 30 and 60 min, not at 90
+    let s = r.review(2)
+    r.press("s", s)
+    check r.st.claimReview(s, r.at + 31)
+    for i in 1 .. 3:
+      waitFor r.c.tick()
+      r.clock[] += 3600
+    check r.c.openUndos == 1                        # still being sent: still followed
+
+  test "failed edits are spaced too":
+    let r = rig()
+    for m in 1 .. 4:
+      let id = r.review(m)
+      r.press("s", id)
+      check r.st.claimReview(id, r.at + 31)
+    r.f.editFails = refused(502, "Bad Gateway")
+    let t0 = epochTime()
+    waitFor r.c.tick()
+    check epochTime() - t0 >= 0.18                 # 4 edits, 50 ms apart
+    check r.c.openUndos == 4
+
+  test "a row that can't be read in tick keeps its follow for the next tick":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    let db = open(r.dir / "state.sqlite3", "", "", "")
+    db.exec(sql"ALTER TABLE reviews RENAME TO reviews_away")
+    waitFor r.c.tick()
+    check r.c.openUndos == 1 and r.st.getMeta(openKeyPrefix & $a) != ""
+    db.exec(sql"ALTER TABLE reviews_away RENAME TO reviews")
+    db.close()
+    waitFor r.c.tick()
+    check "being sent to your channel now" in r.lastEdit["text"]
+
+  test "the 429 pause counts from when the edit's answer came":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    r.f.editFails = Fetched(ok: false, status: 429, error: "HTTP 429",
+      body: """{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":3}}""")
+    r.f.onEdit = proc () {.closure, gcsafe.} =
+      {.cast(gcsafe).}: r.clock[] += 10            # the answer takes 10 s to come
+    waitFor r.c.tick()                              # answered at +10: wait until +13
+    r.f.onEdit = nil
+    r.f.editFails = Fetched()
+    let edits = r.f.named("editMessageText").len
+    r.clock[] += 1                                  # +11: still waiting
+    waitFor r.c.tick()
+    check r.f.named("editMessageText").len == edits
+    r.clock[] += 2                                  # +13
+    waitFor r.c.tick()
+    check r.f.named("editMessageText").len == edits + 1
+
+  test "loadOpen: a row that can't be removed doesn't stop the others; a five-part row that won't parse is logged":
+    let r = rig()
+    r.st.setMeta(openKeyPrefix & "5", "1:2")              # damaged, and its removal fails
+    r.st.setMeta(openKeyPrefix & "6", "x:y:to_send:z:0")  # five parts, but not numbers
+    r.st.setMeta(openKeyPrefix & "7", "42:100:to_send:1:0")
+    let db = open(r.dir / "state.sqlite3", "", "", "")
+    db.exec(sql"""CREATE TRIGGER keep5 BEFORE DELETE ON meta WHEN old.key = 'review_undo:5'
+                  BEGIN SELECT RAISE(ABORT, 'locked'); END""")
+    db.close()
+    r.c.loadOpen()
+    check r.c.openUndos == 1                               # 7 is followed
+    check r.st.getMeta(openKeyPrefix & "6") == ""
+    var damaged6, failed5 = false
+    for l in r.lines[]:
+      if "review_undo:6" in l and "damaged" in l: damaged6 = true
+      if "review_undo:5" in l and "could not read or remove" in l: failed5 = true
+    check damaged6 and failed5
+
+  test "a press whose edit fails for now is shown again by the next tick":
+    let r = rig()
+    let a = r.review(1)
+    r.f.editFails = refused(502, "Bad Gateway")
+    r.press("s", a)
+    check r.status(a) == "to_send" and r.c.openUndos == 1
+    r.f.editFails = Fetched()
+    let edits = r.f.named("editMessageText").len
+    waitFor r.c.tick()
+    check r.f.named("editMessageText").len == edits + 1
+    check ("us:" & $a & ":") in r.lastEdit["reply_markup"]
+    waitFor r.c.tick()
+    check r.f.named("editMessageText").len == edits + 1    # shown now: not again
+    # an undo whose edit fails: the buttons come back at the next tick
+    r.f.editFails = refused(502, "Bad Gateway")
+    r.press("us", a)
+    check r.status(a) == "pending"
+    r.f.editFails = Fetched()
+    waitFor r.c.tick()
+    check ("s:" & $a & ":") in r.lastEdit["reply_markup"]
+
+  test "a press whose edit can never work isn't followed":
+    let r = rig()
+    let a = r.review(1)
+    r.f.editFails = refused(400, "Bad Request: message to edit not found")
+    r.press("s", a)
+    check r.status(a) == "to_send" and r.c.openUndos == 0
+    check r.st.getMeta(openKeyPrefix & $a) == ""
 
 suite "bot control: the switch and the sender (#160)":
   test "bot_control: on for the real bot by default, off for a dry run unless true":
