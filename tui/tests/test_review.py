@@ -7,7 +7,8 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import UNCLEAR
+from conftest import UNCLEAR, until, wait_workers
+from textual import events
 from textual.widgets import Button, DataTable, OptionList, Static
 
 from telenotify_tui import bot
@@ -196,7 +197,7 @@ async def test_filter_read_shows_modal(paths, monkeypatch):
     async with app.run_test() as pilot:
         await open_review(pilot)
         await pilot.press("r")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, CheckModal)
         assert "verdict: review" in str(app.screen.query_one("#check-verdict", Static).content)
@@ -1253,10 +1254,18 @@ async def test_the_undo_wait_warning_survives_a_reload(paths, state, now, monkey
         await pilot.press("s")                              # #11 approved and watched
         await pilot.pause()
         await pilot.press("h")
-        await pilot.pause()
-        await pilot.press("u")                              # too soon after #50 came under the cursor
-        await pilot.pause()
-        assert "only just come under the cursor" in note(app)
+        await until(pilot, lambda: pane._history_mode and pane._hist_row_id is not None, "History's first row")
+        # u made 0.1 s after #50 came under the cursor but handled long after (#151: a pilot press
+        # is timed when it's handled, which a busy machine pushed past the delay). The row came
+        # 10 s ago, so Undo isn't greyed and on_key says nothing: only action_undo, judging by
+        # when u was made, can refuse it.
+        pane._hist_shown_at -= 10
+        pane._sync_controls()
+        assert pane.check_action("undo", ()) is True
+        u = events.Key("u", "u")
+        u.time = pane._hist_shown_at + 0.1
+        app.post_message(u)
+        await until(pilot, lambda: "only just come under the cursor" in note(app), "u's warning")
         pane.reload()
         pane._countdown()
         await pilot.pause()
@@ -1392,6 +1401,39 @@ async def test_the_double_tap_wait_shows_on_the_buttons(paths, state, now, monke
         await pilot.pause()
         assert not app.query_one("#btn-send", Button).disabled
         assert not app.query_one("#btn-discard", Button).disabled
+        assert pane.check_action("send", ()) is True
+
+
+async def test_a_new_post_schedules_the_end_of_its_wait(paths, state, now, monkeypatch):
+    """#147: the test above ends the wait by calling _settled() itself, so this checks that a
+    new post really sets that timer, for DECIDE_DELAY, without waiting for it: set_timer is
+    watched, and what it was given is run once the wait is moved past."""
+    monkeypatch.setattr(ReviewPane, "DECIDE_DELAY", 30.0)
+    add_pending(state, 7, "second post", now - 10)
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await open_review(pilot)
+        pane = app.query_one(ReviewPane)
+        pane._shown_at -= 60                                        # the first post has been read
+        pane._settled()
+        await pilot.pause()
+        timers: list[tuple[float, object]] = []
+        set_timer = pane.set_timer
+
+        def watched(delay, callback=None, *args, **kwargs):
+            timers.append((delay, callback))
+            return set_timer(delay, callback, *args, **kwargs)
+
+        monkeypatch.setattr(pane, "set_timer", watched)
+        await pilot.press("n")                                      # a new post appears
+        await until(pilot, lambda: pane._shown_key is not None and pane.current.msg_id == 7, "#7 shown")
+        assert app.query_one("#btn-send", Button).disabled          # its wait runs
+        ends = [cb for delay, cb in timers if cb == pane._settled]
+        assert ends and all(d == 30.0 for d, cb in timers if cb == pane._settled), timers
+        pane._shown_at -= 60                                        # the wait is over
+        ends[-1]()                                                  # the timer the new post set fires
+        await pilot.pause()
+        assert not app.query_one("#btn-send", Button).disabled
         assert pane.check_action("send", ()) is True
 
 
@@ -1814,7 +1856,7 @@ async def test_y_copies_the_open_post_in_reading_order(paths):
         await open_review(pilot)
         await pilot.press("y")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         assert app.clipboard == UNCLEAR
         assert any("OSC 52" in n.message for n in app._notifications)   # no desktop here: not "Copied"
 
@@ -1848,7 +1890,7 @@ async def test_y_copies_what_a_selection_gives_without_bidi_controls(paths, stat
         await open_review(pilot)
         await pilot.press("y")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         view = app.query_one("#detail-text", PostView)
         selected, _ = view.get_selection(Selection(None, None))
         assert app.clipboard == selected == "before evil and embedded after"
@@ -1872,6 +1914,6 @@ async def test_y_and_the_selection_drop_direction_marks(paths, state, now):
         await open_review(pilot)
         await pilot.press("y")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         selected, _ = app.query_one("#detail-text", PostView).get_selection(Selection(None, None))
         assert app.clipboard == selected == UNCLEAR + "\nhttps://example.com/apply more"

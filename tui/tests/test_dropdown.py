@@ -9,6 +9,7 @@ the release (a person's click is two reads, not one).
 from __future__ import annotations
 
 import pytest
+from conftest import wait_workers
 from textual import events
 from textual.widgets import Select, TabbedContent
 
@@ -19,7 +20,7 @@ from telenotify_tui.dropdown import Dropdown
 async def settle(app, pilot) -> None:
     for _ in range(3):
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
     await pilot.pause()
 
 

@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from conftest import BAD, GOOD
+from conftest import BAD, GOOD, wait_workers
 from textual.widgets import (
     Button,
     Checkbox,
@@ -61,7 +61,7 @@ async def save(pilot) -> None:
     """ctrl+s, then wait for the restart question (it asks systemd first)."""
     await pilot.press("ctrl+s")
     await pilot.pause()
-    await pilot.app.workers.wait_for_complete()
+    await wait_workers(pilot.app)
     await pilot.pause()
 
 
@@ -134,7 +134,7 @@ async def test_restart_confirmed_uses_the_dry_run_service(paths, cfg_path, servi
         await add_keyword(pilot, pane, "filters", "extra_seniority", "lead")
         await save(pilot)
         await pilot.press("y")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
     assert services == [("dry-run", "try-restart")]
 
@@ -367,7 +367,7 @@ async def test_corpus_test_shows_before_and_after(paths, cfg_path, tmp_path, mon
         await add_keyword(pilot, pane, "filters", "extra_not_a_job", "course")
         pane.query_one("#picker-filters", OptionList).focus()
         await pilot.press("t")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, EvalModal)
         table = app.screen.query_one(DataTable)
@@ -416,7 +416,7 @@ async def test_corpus_test_with_the_real_filter(binary, paths, cfg_path, tmp_pat
         await add_keyword(pilot, pane, "filters", "extra_not_a_job", "مهندس")   # rejects the good post
         pane.query_one("#picker-filters", OptionList).focus()
         await pilot.press("t")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, EvalModal), [n.message for n in app._notifications]
         modal = app.screen

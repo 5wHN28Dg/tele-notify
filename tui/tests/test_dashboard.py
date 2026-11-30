@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
+import threading
+import time
 
 import pytest
+from conftest import until, wait_workers
+from textual import events
 from textual.containers import Vertical
 from textual.geometry import Region
 from textual.widgets import DataTable, OptionList, Select, Static, TabbedContent
+from textual.worker import WorkerState
 
 from telenotify_tui import bot
 from telenotify_tui.app import TeleNotifyApp
@@ -39,7 +45,7 @@ def fake_systemctl(monkeypatch):
 async def settle(app, pilot) -> None:
     for _ in range(3):
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
     await pilot.pause()
 
 
@@ -318,10 +324,7 @@ async def test_locked_state_file_arrow_keys_dont_crash_and_it_recovers(paths, st
         db = sqlite3.connect(state, isolation_level=None)
         db.execute("BEGIN EXCLUSIVE")
         try:
-            for _ in range(40):
-                await pilot.pause(0.05)
-                if app.query_one(DashboardPane).snapshot.error:
-                    break
+            await until(pilot, lambda: app.query_one(DashboardPane).snapshot.error, "a read that saw the lock")
             await settle(app, pilot)
             assert app.query_one(DashboardPane).snapshot.error
             await pilot.press("down", "up", "down", "enter")
@@ -339,16 +342,68 @@ async def test_locked_state_file_arrow_keys_dont_crash_and_it_recovers(paths, st
         finally:
             db.execute("ROLLBACK")
             db.close()
-        for _ in range(40):                      # lock gone: the next refresh brings it back
-            await pilot.pause(0.05)
-            if not app.query_one(DashboardPane).snapshot.error:
-                break
+        await until(pilot, lambda: not app.query_one(DashboardPane).snapshot.error,   # lock gone: the
+                    "a read after the lock was gone")                               # next refresh brings it back
         await settle(app, pilot)
         assert feed.row_count == 4
         assert "busy" not in text(app, "#status") and "alive" in text(app, "#status")
         await pilot.press("down")
         await settle(app, pilot)
         assert "review" in text(app, "#feed-detail")
+
+
+async def test_reads_that_end_while_the_dashboard_closes_touch_nothing(paths, monkeypatch):
+    """#143 (a defensive guard): removing the pane takes its widgets away first and stops its
+    workers only after them (the test harness's shutdown does the same; a real quit stops
+    the workers first). A state read and a service check that ended in between reached for
+    #status, already gone (NoMatches). Both are held until that moment, so no clock decides
+    where they end."""
+    from telenotify_tui.screens import dashboard as dash
+
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(app, pilot)
+        pane = app.query_one(DashboardPane)
+        read_gate, read_started = threading.Event(), threading.Event()
+        services_gate = asyncio.Event()
+        load = dash.load_snapshot
+
+        def held_read(*args):
+            read_started.set()
+            assert read_gate.wait(30)
+            return load(*args)
+
+        async def held_services(mode: str) -> str:
+            await services_gate.wait()
+            return "inactive"
+
+        monkeypatch.setattr(dash, "load_snapshot", held_read)
+        monkeypatch.setattr(bot, "service_state", held_services)
+        pane.reload()
+        await until(pilot, read_started.is_set, "the state read started")
+        held = [w for w in app.workers if w.node is pane and not w.is_finished]
+        assert sorted(w.group for w in held) == ["dash-services", "dash-state"]
+
+        seen: list[bool] = []
+        dispatch = pane._dispatch_message
+
+        async def at_unmount(message):
+            if isinstance(message, events.Unmount):   # the widgets are gone, the workers not yet stopped
+                seen.append(not pane.query("#status"))
+                read_gate.set()
+                services_gate.set()
+                deadline = time.monotonic() + 30
+                while not all(w.is_finished for w in held) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+            return await dispatch(message)
+
+        monkeypatch.setattr(pane, "_dispatch_message", at_unmount)
+        await pane.remove()
+        assert seen == [True]                                  # they ended in that gap
+        assert all(w.is_finished for w in held)
+        assert [w.error for w in held] == [None, None]         # and touched nothing that was gone
+        assert all(w.state is WorkerState.SUCCESS for w in held), [w.state for w in held]   # not cancelled
+        assert app.is_running and app._exception is None
 
 
 async def test_banned_chat_in_health_and_alerts(paths):
@@ -992,3 +1047,28 @@ async def test_the_capital_service_keys_are_gone_and_s_is_the_dashboards_only(pa
         assert keys.get("s") != "service_menu"
         assert not [b for b in app.active_bindings.values() if b.binding.action == "service_menu"]
         assert not actions_run(fake_systemctl)
+
+
+async def test_waiting_for_workers_survives_a_refresh_replacing_a_running_one(paths, monkeypatch):
+    """#163: the refresh tick reloads the dashboard, which starts its exclusive
+    service check again and cancels the running one. settle() must keep waiting,
+    not fail with WorkerCancelled. The tick is made to land while the wait runs."""
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(app, pilot)
+        pane = app.query_one(DashboardPane)
+        gate = asyncio.Event()
+
+        async def held(mode: str) -> str:
+            await gate.wait()
+            return "inactive"
+
+        monkeypatch.setattr(bot, "service_state", held)
+        pane.reload()
+        await until(pilot, lambda: any(w.group == "dash-services" and not w.is_finished for w in app.workers),
+                    "a service check running")
+        first = [w for w in app.workers if w.group == "dash-services" and not w.is_finished]
+        asyncio.get_running_loop().call_soon(lambda: (pane.reload(), gate.set()))   # the refresh tick
+        await wait_workers(app)
+        assert all(w.state == WorkerState.CANCELLED for w in first)
+        assert not any(w.group == "dash-services" and not w.is_finished for w in app.workers)

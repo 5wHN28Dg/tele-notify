@@ -9,6 +9,7 @@ import json
 from dataclasses import replace
 
 import pytest
+from conftest import wait_workers
 from textual.containers import Vertical
 from textual.widgets import OptionList, Static, TabbedContent
 
@@ -28,7 +29,7 @@ CONDITIONS = [("textual-dark", False), ("textual-light", False), ("textual-dark"
 async def settle(app, pilot) -> None:
     for _ in range(3):
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
     await pilot.pause()
 
 
