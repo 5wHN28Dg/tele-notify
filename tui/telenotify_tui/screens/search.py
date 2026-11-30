@@ -36,6 +36,7 @@ from textual.worker import get_current_worker
 
 from .. import bot
 from ..clean import clean
+from ..dropdown import Dropdown
 from ..postview import PostView, copy_post
 from ..rtl import Block, visual
 from ..store import BUSY, Judged, is_busy, unreadable_note
@@ -195,8 +196,8 @@ class SearchPane(Vertical):
     def compose(self) -> ComposeResult:
         with Horizontal(id="search-bar"):
             yield Input(placeholder="search text, chat, role, reasons…  (Enter)", id="q")
-            yield Select(VERDICT_OPTIONS, value="all", allow_blank=False, id="verdict")
-            yield Select([(CHATS_LOADING, "all")], value="all", allow_blank=False, id="chat")
+            yield Dropdown(VERDICT_OPTIONS, value="all", allow_blank=False, id="verdict")
+            yield Dropdown([(CHATS_LOADING, "all")], value="all", allow_blank=False, id="chat")
             yield Static("", id="count")
         with Horizontal(id="search-body"):
             table = DataTable(id="results", cursor_type="row", zebra_stripes=True)
