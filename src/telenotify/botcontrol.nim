@@ -15,9 +15,10 @@
 ##   screen's undo does (`undoReview`: only if nothing else changed it, and
 ##   never once the bot has started sending it). `undo_seconds` is read from
 ##   config.json at each decision, as the screen reads it. A decided
-##   message is followed for an hour (`review_undo:<id>` in meta, so across
-##   a restart too): when the bot claims the post, or the screen undoes it,
-##   the message is edited to match. A press on a post already decided
+##   message is followed for an hour, and while its post is being sent
+##   (`review_undo:<id>` in meta, so across a restart too): when the bot
+##   claims or sends the post, a send fails, or the screen undoes it, the
+##   message is edited to match; a failed edit is tried again. A press on a post already decided
 ##   (twice, or elsewhere) is answered "already decided", and the message
 ##   shows what it is now.
 ## * **Commands.** /status (running and connected, dry run or real, the
@@ -61,6 +62,7 @@ const
   offsetKey* = "bot_updates_offset"   ## the next update to read, in the meta table (`offsetKeyFor`)
   openKeyPrefix* = "review_undo:"     ## a review message whose decision is followed, in the meta table
   followSeconds* = 3600               ## a decided review's message is followed this long
+  editGapMs = 50                      ## the least time between two edits in one tick
   buttonKeyPrefix* = "review_button:" ## a review's button token, in the meta table
   defaultPollSeconds* = 25            ## how long Telegram holds one getUpdates open
   pollFetchMs* = (defaultPollSeconds + 10) * 1000
@@ -103,6 +105,7 @@ type
     peeked: bool             # the first poll of this run (no offset) has been made
     configPath*: string      ## config.json, read for `undo_seconds` at each decision ("": `cfg`)
     open: seq[OpenUndo]      # decided review messages followed until they settle
+    editsPausedUntil: int64  # a 429 on an edit: the followed messages wait until then
     busy: bool               # handling an update
 
 proc offsetKeyFor*(token: string): string =
@@ -135,14 +138,21 @@ proc call(c: Controller, meth: string, params: seq[(string, string)], poll = fal
   if poll: result = await c.pollFetch(url)
   else: result = await c.fetch(url)
 
-proc callQuietly(c: Controller, meth: string, params: seq[(string, string)]) {.async.} =
-  ## A call whose failure is only logged. "message is not modified" (an
-  ## edit to the same text) isn't a failure.
+proc callChecked(c: Controller, meth: string, params: seq[(string, string)]): Future[Fetched] {.async.} =
+  ## A call whose failure is logged, and returned: `ok` is false then.
+  ## "message is not modified" (an edit to the same text) isn't a failure.
   try:
-    let r = await c.call(meth, params)
-    if not r.ok and "not modified" notin reason(r):
-      c.say &"   (bot: {meth} failed: {reason(r)})"
-  except CatchableError as e: c.say &"   (bot: {meth} failed: {e.msg.splitLines()[0]})"
+    result = await c.call(meth, params)
+    if not result.ok:
+      if "not modified" in reason(result): result.ok = true
+      else: c.say &"   (bot: {meth} failed: {reason(result)})"
+  except CatchableError as e:
+    c.say &"   (bot: {meth} failed: {e.msg.splitLines()[0]})"
+    result = Fetched(ok: false, error: e.msg.splitLines()[0])
+
+proc callQuietly(c: Controller, meth: string, params: seq[(string, string)]) {.async.} =
+  ## A call whose failure is only logged.
+  discard await c.callChecked(meth, params)
 
 proc undoSeconds*(c: Controller): int =
   ## `undo_seconds` as the screen reads it at each decision (settings_data.py
@@ -275,12 +285,15 @@ proc render*(c: Controller, r: Review): tuple[text, markup: string] =
   (reviewNotice(r.role, r.chatTitle, r.link, hint = "") & "\n\n" & c.decisionLine(r),
    if undoable: c.undoKeyboard(r.id, r.status) else: "")
 
-proc edit(c: Controller, chat, message: int64, look: tuple[text, markup: string]) {.async.} =
+proc editChecked(c: Controller, chat, message: int64, look: tuple[text, markup: string]): Future[Fetched] {.async.} =
   var params = @{"chat_id": $chat, "message_id": $message, "text": clip(look.text, maxReply),
                  "disable_web_page_preview": "true"}
   # no reply_markup: Telegram takes the buttons away
   if look.markup != "": params.add ("reply_markup", look.markup)
-  await c.callQuietly("editMessageText", params)
+  result = await c.callChecked("editMessageText", params)
+
+proc edit(c: Controller, chat, message: int64, look: tuple[text, markup: string]) {.async.} =
+  discard await c.editChecked(chat, message, look)
 
 proc answer(c: Controller, queryId, text: string) {.async.} =
   await c.callQuietly("answerCallbackQuery", @{"callback_query_id": queryId, "text": text})
@@ -305,6 +318,10 @@ proc loadOpen*(c: Controller) =
   try:
     for key in c.st.metaKeys(openKeyPrefix):
       let parts = c.st.getMeta(key).split(':')
+      if parts.len != 5:
+        c.say "   (bot: a damaged followed-message row was skipped: " & key & ")"
+        c.st.deleteMeta(key)
+        continue
       try:
         c.open.add OpenUndo(review: parseBiggestInt(key[openKeyPrefix.len .. ^1]),
                             chat: parseBiggestInt(parts[0]), message: parseBiggestInt(parts[1]),
@@ -389,10 +406,17 @@ proc handleCallback*(c: Controller, q: JsonNode) {.async.} =
   if p.undo: await c.undo(queryId, chat, message, p, r)
   else: await c.decide(queryId, chat, message, p, r)
 
+proc following(c: Controller, review: int64): bool =
+  for o in c.open:
+    if o.review == review: return true
+
 proc tick*(c: Controller) {.async.} =
-  ## Bring each followed review message up to date: when its decision changed
-  ## (the bot claimed the post, or the screen undid it), and once when an
-  ## approval's window closes. Each row is read again just before its edit.
+  ## Bring each followed review message up to date: when its status changed
+  ## (the bot claimed or sent the post, a send failed, the screen undid it),
+  ## and once when an approval's window closes. Each row is read again just
+  ## before its edit. A message is followed for an hour after its decision,
+  ## and longer while its post is being sent; an edit that fails is tried
+  ## again at the next tick (after a 429, once Telegram's wait is over).
   let at = c.now()
   var todo: seq[(OpenUndo, Review)]
   var keep: seq[OpenUndo]
@@ -402,22 +426,37 @@ proc tick*(c: Controller) {.async.} =
     try: (found, r) = c.st.reviewById(o.review)
     except CatchableError: discard
     if not found: drops.add o.review
-    elif at - o.since > followSeconds or r.status != o.decision: todo.add (o, r)
-    elif o.decision == "to_send" and not o.shownDue and at >= c.windowEnd(r):
-      var o = o
-      o.shownDue = true
-      todo.add (o, r)
+    elif r.status != o.decision: todo.add (o, r)
+    elif at - o.since > followSeconds and r.status != "sending": drops.add o.review
+    elif o.decision == "to_send" and not o.shownDue and at >= c.windowEnd(r): todo.add (o, r)
     else: keep.add o
   c.open = keep
   for id in drops: c.forget(id)
   for (o, before) in todo:
     try:
-      # read again: an earlier edit's wait may have let the row change since `before`
       discard before
+      if c.following(o.review): continue     # a press meanwhile follows it afresh
+      if at < c.editsPausedUntil:            # Telegram asked to wait: next tick
+        c.keepOpen o
+        continue
+      # read again: an earlier edit's wait may have let the row change since `before`
       let (found, r) = c.st.reviewById(o.review)
-      if found and r.status == o.decision and at - o.since <= followSeconds: c.keepOpen o
+      if not found:
+        c.forget(o.review)
+        continue
+      let sent = await c.editChecked(o.chat, o.message, c.render(r))
+      if c.following(o.review): continue     # decided again during the edit
+      if not sent.ok:
+        if sent.status == 429: c.editsPausedUntil = at + retryAfterMs(sent, maxBackoffMs) div 1000
+        c.keepOpen o                         # shown as before: tried again next tick
+        continue
+      var n = o
+      n.decision = r.status
+      if r.decidedAt != 0: n.since = r.decidedAt
+      n.shownDue = r.status == "to_send" and at >= c.windowEnd(r)
+      if r.status == "sending" or (r.status != "sent" and at - n.since <= followSeconds): c.keepOpen n
       else: c.forget(o.review)
-      if found: await c.edit(o.chat, o.message, c.render(r))
+      await sleepAsync(editGapMs)            # a little pacing between edits
     except CatchableError as e: c.say "   (bot: " & e.msg.splitLines()[0] & ")"
 
 proc openUndos*(c: Controller): int = c.open.len

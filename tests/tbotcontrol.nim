@@ -385,6 +385,11 @@ suite "bot control: review buttons (#160)":
     waitFor r.c.tick()
     check r.f.named("editMessageText").len == edits + 2
     check "being sent to your channel now" in r.lastEdit["text"] and not r.lastEdit.hasKey("reply_markup")
+    check r.c.openUndos == 2                                  # a until it settles, and b
+    check r.st.decideReview(a, "sent", fromStatus = "sending")
+    waitFor r.c.tick()
+    check r.f.named("editMessageText").len == edits + 3
+    check "Sent to your channel." in r.lastEdit["text"] and not r.lastEdit.hasKey("reply_markup")
     check r.c.openUndos == 1                                  # b, still followed
     check r.st.getMeta(openKeyPrefix & $a) == "" and r.st.getMeta(openKeyPrefix & $b) != ""
 
@@ -675,6 +680,195 @@ suite "review rv166: the saved offset and the menu":
     check r.f.named("setMyCommands").len == 4 and r.lines[].len == 1
     discard waitFor r.c.pollOnce()
     check r.f.named("setMyCommands").len == 4                 # set: not asked again
+
+suite "bot control: followed messages and odd updates (#166 adversarial review)":
+  test "a send that fails after the message said \"being sent\" is shown again":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    waitFor r.c.tick()
+    check "being sent to your channel now" in r.lastEdit["text"]
+    r.st.reopenReview(a, "forward failed")          # the send failed: back in the queue
+    check r.status(a) == "pending"
+    let edits = r.f.named("editMessageText").len
+    waitFor r.c.tick()
+    check r.f.named("editMessageText").len == edits + 1
+    check r.lastEdit.hasKey("reply_markup")
+
+  test "a send that succeeds after \"being sent\" is shown as sent":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    waitFor r.c.tick()
+    check r.st.decideReview(a, "sent", fromStatus = "sending")
+    waitFor r.c.tick()
+    check "Sent to your channel." in r.lastEdit["text"]
+
+  test "an edit refused with 429 is tried again later":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    var fails = true
+    let inner = r.f.fetcher
+    let f429: Fetcher = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        if "editMessageText" in url and fails:
+          discard await inner(url)
+          return Fetched(ok: false, status: 429, error: "HTTP 429",
+                         body: """{"ok":false,"description":"Too Many Requests: retry after 3","parameters":{"retry_after":3}}""")
+        return await inner(url)
+    let c2 = newController("123:SECRET", r.st, r.cfg, false, f429, f429,
+                           proc (line: string) {.closure, gcsafe.} = discard)
+    c2.now = r.c.now                  # the rig's clock, which the test moves past retry_after
+    c2.loadOpen()
+    waitFor c2.tick()                                       # 429
+    fails = false
+    let edits = r.f.named("editMessageText").len
+    r.clock[] += 5
+    waitFor c2.tick()
+    check r.f.named("editMessageText").len > edits
+
+  test "a re-decision during tick's edit doesn't leave a stale duplicate follow":
+    let r = rig()
+    let a = r.review(1)
+    let b = r.review(2)
+    r.press("s", a)
+    r.press("s", b)
+    r.clock[] += 31
+    var once = false
+    r.f.onEdit = proc () {.closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        if not once:
+          once = true
+          r.press("us", b)          # Undo b, then Send b again, while tick waits on a's edit
+          r.press("s", b)
+    waitFor r.c.tick()
+    check r.c.openUndos == 2        # a and b, once each
+
+  test "loadOpen never raises on a damaged row, and says so":
+    let r = rig()
+    r.st.setMeta(openKeyPrefix & "5", "1:2")
+    var raised = false
+    try: r.c.loadOpen()
+    except CatchableError, Defect: raised = true
+    check not raised
+    check r.c.openUndos == 0 and r.st.getMeta(openKeyPrefix & "5") == ""
+    check r.lines[].len == 1 and "damaged" in r.lines[0]
+
+  test "owner only: odd update shapes are ignored":
+    let r = rig()
+    let id = r.review(1)
+    let t = r.c.buttonToken(id)
+    # inline message (no message), string ids, sender_chat, bot flag, forwarded
+    waitFor r.c.handleUpdate(%*{"update_id": 1, "callback_query": {"id": "q", "from": {"id": owner},
+      "inline_message_id": "x", "data": "s:" & $id & ":" & t}})
+    waitFor r.c.handleUpdate(%*{"update_id": 2, "callback_query": {"id": "q", "from": {"id": $owner},
+      "data": "s:" & $id & ":" & t, "message": {"message_id": 1, "chat": {"id": $owner}}}})
+    waitFor r.c.handleUpdate(%*{"update_id": 3, "message": {"message_id": 1, "sender_chat": {"id": owner},
+      "chat": {"id": owner}, "text": "/status"}})
+    waitFor r.c.handleUpdate(%*{"update_id": 4, "message": {"message_id": 1, "from": {"id": 7, "is_bot": true},
+      "chat": {"id": owner}, "text": "/status", "forward_from": {"id": owner}}})
+    waitFor r.c.handleUpdate(%*{"update_id": 5, "callback_query": {"id": "q", "from": {"id": owner},
+      "data": "s:" & $id & ":" & t, "message": {"message_id": 1, "chat": {"id": -owner}}}})
+    check r.f.calls.len == 0 and r.status(id) == "pending"
+
+  test "a restart in the middle of a 100-update batch: nothing lost or doubled":
+    let r = rig()
+    for i in 1 .. 150:
+      r.f.updates.add %*{"update_id": 1000 + i, "message": {"message_id": i, "from": {"id": owner},
+                                                     "chat": {"id": owner}, "text": "/help"}}
+    # emulate limit=100 by answering the first poll with the first 100 only
+    var first = newJArray()
+    for i in 0 ..< 100: first.add r.f.updates[i]
+    r.f.polls.add Fetched(ok: true, status: 200, body: $(%*{"ok": true, "result": first}))
+    # stop after 60 handled
+    var handled = 0
+    r.f.onEdit = nil
+    discard handled
+    let stopAt = 60
+    let c = r.c
+    let inner = r.f.fetcher
+    let counting: Fetcher = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        result = await inner(url)
+        if "sendMessage" in url and r.f.named("sendMessage").len >= stopAt: c.stop[] = true
+    let c1 = newController("123:SECRET", r.st, r.cfg, false, counting, counting,
+                           proc (line: string) {.closure, gcsafe.} = discard)
+    c1.stop = c.stop
+    discard waitFor c1.pollOnce()
+    check r.f.named("sendMessage").len == 60
+    let c2 = newController("123:SECRET", r.st, r.cfg, false, r.f.fetcher, r.f.fetcher,
+                           proc (line: string) {.closure, gcsafe.} = discard)
+    var first2 = newJArray()
+    for i in 0 ..< 100: first2.add r.f.updates[i]
+    r.f.polls.add Fetched(ok: true, status: 200, body: $(%*{"ok": true, "result": first2}))
+    discard waitFor c2.pollOnce()
+    discard waitFor c2.pollOnce()
+    check r.f.named("sendMessage").len == 150
+
+  test "a post still being sent after the hour stays followed until it is sent":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    r.clock[] += 2 * 3600
+    waitFor r.c.tick()
+    check "being sent to your channel now" in r.lastEdit["text"] and r.c.openUndos == 1
+    waitFor r.c.tick()
+    check r.c.openUndos == 1
+    check r.st.decideReview(a, "sent", fromStatus = "sending")
+    waitFor r.c.tick()
+    check "Sent to your channel." in r.lastEdit["text"] and r.c.openUndos == 0
+
+  test "after a 429 on an edit, the followed messages wait for Telegram's retry_after":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    var fails = true
+    let inner = r.f.fetcher
+    let f429: Fetcher = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        if "editMessageText" in url and fails:
+          discard await inner(url)
+          return Fetched(ok: false, status: 429, error: "HTTP 429",
+                         body: """{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":3}}""")
+        return await inner(url)
+    let c2 = newController("123:SECRET", r.st, r.cfg, false, f429, f429,
+                           proc (line: string) {.closure, gcsafe.} = discard)
+    c2.now = r.c.now
+    c2.loadOpen()
+    waitFor c2.tick()                                       # 429: wait 3 s
+    fails = false
+    let edits = r.f.named("editMessageText").len
+    r.clock[] += 1
+    waitFor c2.tick()
+    check r.f.named("editMessageText").len == edits        # still waiting
+    check c2.openUndos == 1
+    r.clock[] += 3
+    waitFor c2.tick()
+    check r.f.named("editMessageText").len == edits + 1
+    check "being sent to your channel now" in r.lastEdit["text"]
+
+  test "a press during the message's own edit takes the follow over":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    r.clock[] += 31
+    var once = false
+    r.f.onEdit = proc () {.closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        if not once:
+          once = true
+          r.press("us", a)          # Undo, then Send again, while tick waits on this very edit
+          r.press("s", a)
+    waitFor r.c.tick()
+    check r.c.openUndos == 1
+    let since = r.st.reviewById(a).review.decidedAt
+    check r.st.getMeta(openKeyPrefix & $a).split(':')[3] == $since
 
 suite "bot control: the switch and the sender (#160)":
   test "bot_control: on for the real bot by default, off for a dry run unless true":
