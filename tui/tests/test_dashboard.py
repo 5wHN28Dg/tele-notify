@@ -8,7 +8,7 @@ import threading
 import time
 
 import pytest
-from conftest import until
+from conftest import until, wait_workers
 from textual import events
 from textual.containers import Vertical
 from textual.geometry import Region
@@ -45,7 +45,7 @@ def fake_systemctl(monkeypatch):
 async def settle(app, pilot) -> None:
     for _ in range(3):
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
     await pilot.pause()
 
 
@@ -1047,3 +1047,28 @@ async def test_the_capital_service_keys_are_gone_and_s_is_the_dashboards_only(pa
         assert keys.get("s") != "service_menu"
         assert not [b for b in app.active_bindings.values() if b.binding.action == "service_menu"]
         assert not actions_run(fake_systemctl)
+
+
+async def test_waiting_for_workers_survives_a_refresh_replacing_a_running_one(paths, monkeypatch):
+    """#163: the refresh tick reloads the dashboard, which starts its exclusive
+    service check again and cancels the running one. settle() must keep waiting,
+    not fail with WorkerCancelled. The tick is made to land while the wait runs."""
+    app = TeleNotifyApp(paths, refresh_seconds=0)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await settle(app, pilot)
+        pane = app.query_one(DashboardPane)
+        gate = asyncio.Event()
+
+        async def held(mode: str) -> str:
+            await gate.wait()
+            return "inactive"
+
+        monkeypatch.setattr(bot, "service_state", held)
+        pane.reload()
+        await until(pilot, lambda: any(w.group == "dash-services" and not w.is_finished for w in app.workers),
+                    "a service check running")
+        first = [w for w in app.workers if w.group == "dash-services" and not w.is_finished]
+        asyncio.get_running_loop().call_soon(lambda: (pane.reload(), gate.set()))   # the refresh tick
+        await wait_workers(app)
+        assert all(w.state == WorkerState.CANCELLED for w in first)
+        assert not any(w.group == "dash-services" and not w.is_finished for w in app.workers)

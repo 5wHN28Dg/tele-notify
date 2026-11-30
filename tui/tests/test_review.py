@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import UNCLEAR, until
+from conftest import UNCLEAR, until, wait_workers
 from textual import events
 from textual.widgets import Button, DataTable, OptionList, Static
 
@@ -197,7 +197,7 @@ async def test_filter_read_shows_modal(paths, monkeypatch):
     async with app.run_test() as pilot:
         await open_review(pilot)
         await pilot.press("r")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         assert isinstance(app.screen, CheckModal)
         assert "verdict: review" in str(app.screen.query_one("#check-verdict", Static).content)
@@ -1255,8 +1255,13 @@ async def test_the_undo_wait_warning_survives_a_reload(paths, state, now, monkey
         await pilot.pause()
         await pilot.press("h")
         await until(pilot, lambda: pane._history_mode and pane._hist_row_id is not None, "History's first row")
-        # u made 0.1 s after #50 came under the cursor, however late it is handled (#151: a pilot
-        # press is timed when it's handled, which a busy machine pushed past the delay)
+        # u made 0.1 s after #50 came under the cursor but handled long after (#151: a pilot press
+        # is timed when it's handled, which a busy machine pushed past the delay). The row came
+        # 10 s ago, so Undo isn't greyed and on_key says nothing: only action_undo, judging by
+        # when u was made, can refuse it.
+        pane._hist_shown_at -= 10
+        pane._sync_controls()
+        assert pane.check_action("undo", ()) is True
         u = events.Key("u", "u")
         u.time = pane._hist_shown_at + 0.1
         app.post_message(u)
@@ -1851,7 +1856,7 @@ async def test_y_copies_the_open_post_in_reading_order(paths):
         await open_review(pilot)
         await pilot.press("y")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         assert app.clipboard == UNCLEAR
         assert any("OSC 52" in n.message for n in app._notifications)   # no desktop here: not "Copied"
 
@@ -1885,7 +1890,7 @@ async def test_y_copies_what_a_selection_gives_without_bidi_controls(paths, stat
         await open_review(pilot)
         await pilot.press("y")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         view = app.query_one("#detail-text", PostView)
         selected, _ = view.get_selection(Selection(None, None))
         assert app.clipboard == selected == "before evil and embedded after"
@@ -1909,6 +1914,6 @@ async def test_y_and_the_selection_drop_direction_marks(paths, state, now):
         await open_review(pilot)
         await pilot.press("y")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         selected, _ = app.query_one("#detail-text", PostView).get_selection(Selection(None, None))
         assert app.clipboard == selected == UNCLEAR + "\nhttps://example.com/apply more"

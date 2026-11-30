@@ -7,7 +7,7 @@ import time
 from datetime import date, datetime, timedelta
 
 import pytest
-from conftest import SCHEMA
+from conftest import SCHEMA, wait_workers
 from textual.widgets import DataTable, Input, Select, Static
 
 from telenotify_tui import bot
@@ -328,7 +328,7 @@ def quiet_systemctl(monkeypatch):
 async def settle(app, pilot) -> None:
     for _ in range(3):
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
     await pilot.pause()
 
 

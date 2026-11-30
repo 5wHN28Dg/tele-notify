@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import REPO, SCHEMA, fill
+from conftest import REPO, SCHEMA, fill, wait_workers
 from rich.text import Text
 from textual.widgets import DataTable, Select, TabbedContent
 
@@ -108,7 +108,7 @@ def assert_literal(table: DataTable, s: str) -> None:
 async def settle(app, pilot) -> None:
     for _ in range(3):
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
     await pilot.pause()
 
 

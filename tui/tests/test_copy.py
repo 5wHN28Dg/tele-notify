@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import UNCLEAR
+from conftest import UNCLEAR, wait_workers
 from test_review import open_review
 
 from telenotify_tui import postview
@@ -45,7 +45,7 @@ async def copy_in_review(paths, text: str = HOSTILE) -> TeleNotifyApp:
         await open_review(pilot)
         await pilot.press("y")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
     return app
 
@@ -219,7 +219,7 @@ exit 0
             await open_review(pilot)
             start = time.monotonic()
             await pilot.press("y")
-            await app.workers.wait_for_complete()
+            await wait_workers(app)
             took = time.monotonic() - start
             assert toast(app).startswith("Copied the post's text ("), toast(app)
             assert took < 1.0, took

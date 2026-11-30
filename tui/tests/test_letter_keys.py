@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import wait_workers
 from textual.screen import Screen
 from textual.widgets import (
     Checkbox,
@@ -55,7 +56,7 @@ def fake_systemctl(monkeypatch):
 async def settle(app, pilot) -> None:
     for _ in range(3):
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
     await pilot.pause()
 
 

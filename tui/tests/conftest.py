@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+from textual.worker import WorkerCancelled
 
 from telenotify_tui.paths import Paths
 
@@ -202,3 +203,17 @@ async def until(pilot, ready, what: str) -> None:
             return
         await pilot.pause(0.01)
     raise AssertionError(f"never happened: {what}")
+
+
+async def wait_workers(app, rounds: int = 20) -> None:
+    """Wait until no worker is running. Textual's wait_for_complete() lets
+    WorkerCancelled out when a worker it waits for is replaced meanwhile (the
+    refresh tick starts an exclusive worker again, cancelling the running one),
+    so wait again, for the workers running now. A worker that fails still raises."""
+    for _ in range(rounds):
+        try:
+            await app.workers.wait_for_complete()
+            return
+        except WorkerCancelled:
+            continue
+    raise AssertionError(f"workers were still being replaced after {rounds} waits")

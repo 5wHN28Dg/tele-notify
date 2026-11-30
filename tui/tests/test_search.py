@@ -8,7 +8,7 @@ import traceback
 from typing import Self
 
 import pytest
-from conftest import BAD, GOOD, UNCLEAR, until
+from conftest import BAD, GOOD, UNCLEAR, until, wait_workers
 from textual.widgets import Button, DataTable, Input, Select, Static, TextArea
 
 from telenotify_tui import bot
@@ -45,7 +45,7 @@ async def settle(app, pilot) -> None:
     """Let the search (read in a thread) finish and its results show."""
     for _ in range(3):
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
     await pilot.pause()
 
 
@@ -147,14 +147,14 @@ async def test_rejudge_shows_then_and_now_and_flags_a_change(paths, tmp_path, mo
         await settle(app, pilot)
         app.query_one("#results", DataTable).focus()
         await pilot.press("j")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         out = text_of(app, "#judge-result")
         assert "then: reject" in out and "now: publish" in out and "CHANGED" in out
         assert "• location: baghdad" in out
         assert calls == [(BAD, False, False)]
         await pilot.press("J")  # following links shows what was read
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         assert calls[-1] == (BAD, True, True)
         assert "read: " + BAD in text_of(app, "#judge-result")
@@ -170,7 +170,7 @@ async def test_rejudge_error_is_shown_not_raised(paths, tmp_path, monkeypatch):
     async with app.run_test(size=(120, 40)) as pilot:
         await open_search(app, pilot)
         await pilot.click("#rejudge")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         assert "Couldn't judge: boom" in text_of(app, "#judge-result")
 
@@ -206,7 +206,7 @@ async def test_paste_mode_returns_a_verdict(paths, tmp_path, monkeypatch):
         assert area.has_focus
         await pilot.press(*"a test post")
         await pilot.click("#paste-judge")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         out = text_of(app, "#paste-result")
         assert "verdict: review" in out and "• no sign of level" in out
@@ -224,7 +224,7 @@ async def test_rejudge_good_post_with_the_real_binary(paths, binary):
         assert pane._selected.text == GOOD
         assert app.query_one("#results", DataTable).has_focus
         await pilot.press("j")
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         await pilot.pause()
         out = text_of(app, "#judge-result")
         assert "now: publish" in out and "(same)" in out, out
@@ -1465,7 +1465,7 @@ async def test_y_copies_the_selected_post_in_reading_order(paths):
         assert selected is not None and selected.text == UNCLEAR   # two lines, drawn right to left
         await pilot.press("y")
         await pilot.pause()
-        await app.workers.wait_for_complete()
+        await wait_workers(app)
         assert app.clipboard == selected.text
         assert any("OSC 52" in n.message for n in app._notifications)   # no desktop here: not "Copied"
         await pilot.press("p")                    # the paste box: y is a letter typed there
