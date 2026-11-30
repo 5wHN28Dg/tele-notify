@@ -1439,3 +1439,12 @@ suite "bot control: the last review round of #166":
 
   test "\"this button no longer works\" says what to do next, within Telegram's 200 characters":
     check "terminal screen" in noLongerWorks and noLongerWorks.len <= 200
+
+  test "an interrupted send keeps its warning even when a later failure sits after it (#166 round 3)":
+    # withProblem folds a repeat into its earlier part, so the last part isn't
+    # always the newest event: interrupted, failed with X, interrupted again.
+    let warn = "The bot stopped while sending this, so it may already be in your channel: " &
+               "check the channel before sending it again."
+    check backInQueueWords("no level; " & interruptedSend & " (2 tries); could not send: FLOOD_WAIT 30") == warn
+    check backInQueueWords("no level; " & interruptedSend & " (2 tries); not posted: it isn't from a public channel") == warn
+    check backInQueueWords("no level; could not send: FLOOD_WAIT 30") != warn

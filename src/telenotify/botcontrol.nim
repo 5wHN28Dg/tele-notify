@@ -337,13 +337,17 @@ proc sendErrorWords(why: string): string =
 proc backInQueueWords*(reasons: string): string =
   ## Why a post is back in the queue after a send attempt, in the screen's
   ## words (review.py `_back_in_queue`): the newest reason part that says so.
-  ## "" when none does.
+  ## "" when none does. A send the bot was stopped in comes first, wherever its
+  ## part sits: `withProblem` folds a repeat into its earlier part, so a later
+  ## failure can sit after a newer interruption, and missing this warning could
+  ## send the post twice.
   let parts = reasons.split("; ")
-  for i in countdown(parts.high, 0):
-    let part = parts[i].strip
-    if part.startsWith("the bot stopped while sending it"):
+  for p in parts:
+    if "the bot stopped while sending it" in p:
       return "The bot stopped while sending this, so it may already be in your channel: " &
              "check the channel before sending it again."
+  for i in countdown(parts.high, 0):
+    let part = parts[i].strip
     let held = part.afterLead("not posted")
     if held != "":
       var words = "\u2068" & plainField(held, 60) & "\u2069"
