@@ -1156,7 +1156,7 @@ suite "notifications through your own bot (#122)":
     check sent[1].startsWith("🔎 For review") and "chat1" in sent[1] and "https://t.me/c/1/11" in sent[1]
     # the role isolated from the English around it; what to do next last (review run 2)
     check sent[0] == "✅ Published: \u2068مهندس كهرباء\u2069\nchat1\nhttps://t.me/c/1/10"
-    check sent[1] == "🔎 For review: \u2068مهندس كهرباء\u2069\nchat1\nhttps://t.me/c/1/11\n" & reviewHint
+    check sent[1] == "🔎 For review: \u2068مهندس كهرباء\u2069\n\u2068chat1\u2069\nhttps://t.me/c/1/11\n" & reviewHint
     check reviewHint == "Review: telenotify review, or the screen's Review tab (2)"
 
   test "with bot control, a post for review comes with its Send, Match and Discard buttons (#160)":
@@ -1178,7 +1178,7 @@ suite "notifications through your own bot (#122)":
     check marked.len == 1
     let id = st.reviewIdFor(-1, 11)
     check id != 0
-    check marked[0][0] == "🔎 For review: \u2068مهندس كهرباء\u2069\nchat1\nhttps://t.me/c/1/11\n" & buttonsHint
+    check marked[0][0] == "🔎 For review: \u2068مهندس كهرباء\u2069\n\u2068chat1\u2069\nhttps://t.me/c/1/11\n" & buttonsHint
     for a in ["s:", "m:", "d:"]:
       check (a & $id & ":" & st.getMeta(buttonKeyPrefix & $id)) in marked[0][1]
 
@@ -1363,7 +1363,7 @@ suite "notifications through your own bot (#122)":
     waitFor l.sendApproved(afterWindow())
     waitFor l.flushNotifications()
     check sent[] == @["📥 Backlog read: 1 for review\n" & reviewHint,
-                      "🔎 For review: \u2068مهندس كهرباء\u2069\nchat1\nhttps://t.me/c/1/21\n" & reviewHint]
+                      "🔎 For review: \u2068مهندس كهرباء\u2069\n\u2068chat1\u2069\nhttps://t.me/c/1/21\n" & reviewHint]
     waitFor l.alert("still on")                         # alerts follow "alerts"
     waitFor l.flushNotifications()
     check sent[].len == 3 and sent[2].startsWith("⚠️ tele-notify: still on")

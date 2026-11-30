@@ -15,13 +15,18 @@
 ##   screen's undo does (`undoReview`: only if nothing else changed it, and
 ##   never once the bot has started sending it). `undo_seconds` is read from
 ##   config.json at each decision, as the screen reads it. A decided
-##   message is followed for an hour, and while its post is being sent
-##   (`review_undo:<id>` in meta, so across a restart too): when the bot
-##   claims or sends the post, a send fails, or the screen undoes it, the
-##   message is edited to match. An edit that fails for now (a timeout, a
-##   5xx, a 429) is tried again by the next tick, within that hour; one
-##   Telegram will never take (a 4xx: the message is gone, can't be edited,
-##   or the bot was blocked) ends the follow. A press on a post already decided
+##   message is followed for an hour, or while its post waits to be sent
+##   or is being sent, never more than 24 hours (`review_undo:<id>` in meta,
+##   so across a restart too): when the bot claims or sends the post, or the
+##   screen undoes it, the message is edited to match; a post back in the
+##   queue after a send attempt says why first (the screen's words: a failed
+##   send, a post held back, a stop mid-send that may already have reached
+##   the channel). An edit that fails for now (a timeout, a 5xx, a 429) is
+##   tried again by the next tick, after a 429 once `retry_after` is over by
+##   the monotonic clock; one Telegram will never take (a 4xx: the message is
+##   gone, can't be edited, or the bot was blocked) ends the follow at once.
+##   The loop's edits in one chat are about a second apart. A press on a
+##   post already decided
 ##   (twice, or elsewhere) is answered "already decided", and the message
 ##   shows what it is now.
 ## * **Commands.** /status (running and connected, dry run or real, the
@@ -58,14 +63,16 @@
 ## longer works"). Tokens of reviews sent more than 7 days ago (or gone)
 ## are cleared at start-up.
 
-import std/[asyncdispatch, json, strutils, strformat, uri, times, sysrand, os]
+import std/[asyncdispatch, json, strutils, strformat, uri, times, sysrand, os, monotimes, tables]
 import config, fetch, state, notify, listener, labels, summary
 
 const
   offsetKey* = "bot_updates_offset"   ## the next update to read, in the meta table (`offsetKeyFor`)
   openKeyPrefix* = "review_undo:"     ## a review message whose decision is followed, in the meta table
-  followSeconds* = 3600               ## a decided review's message is followed this long
-  editGapMs = 50                      ## the least time between two edits in one tick
+  followSeconds* = 3600               ## a decided review's message is followed this long ...
+  maxFollowSeconds* = 86400           ## ... or while its post waits to be sent or is being sent, never longer than this
+  noLongerWorks* = "This button no longer works. Review the post in the terminal screen's Review tab, " &
+                   "or with telenotify review"
   buttonKeyPrefix* = "review_button:" ## a review's button token, in the meta table
   defaultPollSeconds* = 25            ## how long Telegram holds one getUpdates open
   pollFetchMs* = (defaultPollSeconds + 10) * 1000
@@ -74,6 +81,10 @@ const
   keepTokensDays = 7
   maxReply = 4000                     ## a reply's length, under Telegram's 4096
   statsChats = 10                     ## /stats names the busiest chats, at most this many
+
+var editGapMs* = 1000
+  ## the least time between two edits of followed messages in one chat
+  ## (Telegram's Bot FAQ: about one message a second per chat; tests set 0)
 
 const builtVersion* = staticExec("git -C " & quoteShell(currentSourcePath.parentDir) &
                                  " describe --tags --always 2>/dev/null").strip
@@ -108,7 +119,9 @@ type
     peeked: bool             # the first poll of this run (no offset) has been made
     configPath*: string      ## config.json, read for `undo_seconds` at each decision ("": `cfg`)
     open: seq[OpenUndo]      # decided review messages followed until they settle
-    editsPausedUntil: int64  # a 429 on an edit: the followed messages wait until then
+    editsPausedUntil: int64  # a 429 on an edit: the followed messages wait until then (`mono`, ms)
+    mono*: Clock             ## a monotonic clock in ms (tests set their own)
+    lastEdit: Table[int64, int64]   # per chat: when (`mono`) a followed message was last edited
     busy: bool               # handling an update
 
 proc offsetKeyFor*(token: string): string =
@@ -121,6 +134,7 @@ proc newController*(token: string, st: State, cfg: Config, dryRun: bool, fetch, 
   Controller(token: token, st: st, cfg: cfg, dryRun: dryRun, fetch: fetch, pollFetch: pollFetch,
              log: log, version: (if builtVersion != "": builtVersion else: "unknown"),
              now: proc (): int64 {.closure, gcsafe.} = getTime().toUnix,
+             mono: proc (): int64 {.closure, gcsafe.} = getMonoTime().ticks div 1_000_000,
              stop: (if stop != nil: stop else: new bool), pollSeconds: defaultPollSeconds,
              backoffMs: firstBackoffMs, offKey: offsetKeyFor(token))
 
@@ -278,12 +292,81 @@ proc decisionLine(c: Controller, r: Review): string =
   of "pending": "Waiting for review."
   else: "It is no longer in the review queue."
 
+const sendErrors = [
+  ("Have no write access to the chat", "this account may not post in the channel"),
+  ("CHAT_WRITE_FORBIDDEN", "this account may not post in the channel"),
+  ("Need administrator rights in the channel chat", "this account isn't an admin of the channel"),
+  ("CHAT_ADMIN_REQUIRED", "this account isn't an admin of the channel"),
+  ("Message has protected content and can't be forwarded",
+   "the source doesn't allow forwarding, and the post has no link to share"),
+  ("no link to the post", "the post has no link to share"),
+  ("FLOOD_WAIT", "Telegram asked to slow down")]
+  ## why a send failed, in the screen's words (review.py SEND_ERRORS)
+const heldBackWords = [
+  ("it isn't from a public channel", "it isn't from a public channel, so it can't be republished; " &
+                                     "post it yourself or discard it"),
+  ("the summary would say nothing", "a summary would say nothing (no role or way to apply found)")]
+  ## held back on purpose (#80), in the screen's words (review.py HELD_BACK)
+
+proc afterLead(part, lead: string): string =
+  ## "lead: x" or "lead (2 tries): x" -> "x"; "" when `part` isn't one.
+  if not part.startsWith(lead): return ""
+  var rest = part[lead.len .. ^1]
+  if rest.startsWith(" ("):
+    let close = rest.find("): ")
+    if close < 0: return ""
+    let inside = rest[2 ..< close]
+    if not (inside.endsWith(" try") or inside.endsWith(" tries")): return ""
+    rest = rest[close + 1 .. ^1]
+  if not rest.startsWith(": "): return ""
+  rest[2 .. ^1]
+
+proc sendErrorWords(why: string): string =
+  ## The screen's `send_error_words`: Telegram's own strings mapped, a flood
+  ## wait said as such, anything else shortened (as inert text).
+  let i = why.find("Too Many Requests: retry after ")
+  if i >= 0:
+    var n = ""
+    for ch in why[i + "Too Many Requests: retry after ".len .. ^1]:
+      if ch in Digits: n.add ch else: break
+    if n != "": return "Telegram asked to wait " & n & " s before sending more"
+  for (k, v) in sendErrors:
+    if k in why: return v
+  "\u2068" & plainField(why, 60) & "\u2069"
+
+proc backInQueueWords*(reasons: string): string =
+  ## Why a post is back in the queue after a send attempt, in the screen's
+  ## words (review.py `_back_in_queue`): the newest reason part that says so.
+  ## "" when none does.
+  let parts = reasons.split("; ")
+  for i in countdown(parts.high, 0):
+    let part = parts[i].strip
+    if part.startsWith("the bot stopped while sending it"):
+      return "The bot stopped while sending this, so it may already be in your channel: " &
+             "check the channel before sending it again."
+    let held = part.afterLead("not posted")
+    if held != "":
+      var words = "\u2068" & plainField(held, 60) & "\u2069"
+      for (k, v) in heldBackWords:
+        if held.startsWith(k): words = v
+      return "Not sent: " & words & ". It's back in the review queue."
+    var failed = part.afterLead("could not send")
+    if failed == "": failed = part.afterLead("error")
+    if failed != "":
+      return "Sending failed: " & sendErrorWords(failed) & ". It's back in the review queue."
+  ""
+
 proc render*(c: Controller, r: Review): tuple[text, markup: string] =
   ## The review message as it should look now: buttons while it waits, then
   ## the decision, with Undo as long as the screen could undo it: an approval
   ## the bot hasn't started sending, a match or a discard (#76).
   if r.status == "pending":
-    return (reviewNotice(r.role, r.chatTitle, r.link, buttonsHint), c.reviewKeyboard(r.id))
+    # pending with a decision time: back from a send attempt (an undo clears
+    # it), so say why before Send is offered again
+    let back = if r.decidedAt != 0: backInQueueWords(r.reasons) else: ""
+    if back == "": return (reviewNotice(r.role, r.chatTitle, r.link, buttonsHint), c.reviewKeyboard(r.id))
+    return (reviewNotice(r.role, r.chatTitle, r.link, hint = "") & "\n\n" & back & "\n" & buttonsHint,
+            c.reviewKeyboard(r.id))
   let undoable = r.status in ["to_send", "kept", "discarded"]
   (reviewNotice(r.role, r.chatTitle, r.link, hint = "") & "\n\n" & c.decisionLine(r),
    if undoable: c.undoKeyboard(r.id, r.status) else: "")
@@ -358,7 +441,7 @@ proc permanent(r: Fetched): bool =
 proc waitAfter429(c: Controller, r: Fetched) =
   ## After a 429 on an edit: no followed message is edited before Telegram's
   ## wait is over, counted from when the answer came.
-  if r.status == 429: c.editsPausedUntil = c.now() + retryAfterMs(r, maxBackoffMs) div 1000
+  if r.status == 429: c.editsPausedUntil = c.mono() + retryAfterMs(r, maxBackoffMs)
 
 proc pressEdit(c: Controller, chat, message, review: int64, look: tuple[text, markup: string],
                since: int64) {.async.} =
@@ -440,7 +523,7 @@ proc handleCallback*(c: Controller, q: JsonNode) {.async.} =
   let message = q{"message", "message_id"}.getBiggestInt
   let (ok, p) = parsePress(q{"data"}.getStr)
   if not ok or c.st.getMeta(buttonKeyPrefix & $p.id) != p.token:
-    await c.answer(queryId, "This button no longer works")
+    await c.answer(queryId, noLongerWorks)
     return
   let (found, r) = c.st.reviewById(p.id)
   if not found:
@@ -472,8 +555,10 @@ proc tick*(c: Controller) {.async.} =
     except CatchableError:
       keep.add o                             # can't tell now: try again next tick
       continue
+    let waiting = o.decision in ["to_send", "sending"] or r.status in ["to_send", "sending"]
     if not found: drops.add o.review
-    elif at - o.since > followSeconds and o.decision != "sending" and r.status != "sending":
+    elif at - o.since > maxFollowSeconds: drops.add o.review     # never longer than a day
+    elif at - o.since > followSeconds and not waiting:
       drops.add o.review                     # the hour is over, failed edits included
     elif r.status != o.decision: todo.add (o, r)
     elif o.decision == "to_send" and not o.shownDue and at >= c.windowEnd(r): todo.add (o, r)
@@ -484,7 +569,7 @@ proc tick*(c: Controller) {.async.} =
     try:
       discard before
       if c.following(o.review): continue     # a press meanwhile follows it afresh
-      if c.now() < c.editsPausedUntil:       # Telegram asked to wait: next tick
+      if c.mono() < c.editsPausedUntil:      # Telegram asked to wait: next tick
         c.keepOpen o
         continue
       # read again: an earlier edit's wait may have let the row change since `before`
@@ -496,7 +581,10 @@ proc tick*(c: Controller) {.async.} =
       if not found:
         c.forget(o.review)
         continue
+      let wait = editGapMs - (c.mono() - c.lastEdit.getOrDefault(o.chat, low(int64) div 2)).int
+      if wait > 0: await sleepAsync(min(wait, editGapMs))   # about one edit a second per chat
       let sent = await c.editChecked(o.chat, o.message, c.render(r))
+      c.lastEdit[o.chat] = c.mono()
       if c.following(o.review): discard      # decided again during the edit
       elif not sent.ok:
         c.waitAfter429(sent)
@@ -507,9 +595,10 @@ proc tick*(c: Controller) {.async.} =
         n.decision = r.status
         if r.decidedAt != 0: n.since = r.decidedAt
         n.shownDue = r.status == "to_send" and at >= c.windowEnd(r)
-        if r.status == "sending" or (r.status != "sent" and at - n.since <= followSeconds): c.keepOpen n
+        let age = at - n.since
+        if age <= maxFollowSeconds and (r.status in ["to_send", "sending"] or
+                                        (r.status != "sent" and age <= followSeconds)): c.keepOpen n
         else: c.forget(o.review)
-      await sleepAsync(editGapMs)            # a little pacing between edits, failed ones too
     except CatchableError as e: c.say "   (bot: " & e.msg.splitLines()[0] & ")"
 
 proc openUndos*(c: Controller): int = c.open.len

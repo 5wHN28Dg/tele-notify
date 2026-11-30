@@ -132,10 +132,22 @@ proc isolated*(role: string): string =
   ## reorders the other; "a post" when there's none.
   if role == "": "a post" else: "\u2068" & role & "\u2069"
 
+proc titleLine*(title: string): string =
+  ## A chat's title as one inert, isolated line (MSG2, T7): up to its first
+  ## line break (a title can't fake a line of ours), without direction
+  ## controls or entities (`plainField`), at most 60 characters.
+  var first = title
+  for i, ch in title:
+    if ch in {'\n', '\r'}:
+      first = title[0 ..< i]
+      break
+  "\u2068" & plainField(first, 60) & "\u2069"
+
 proc reviewNotice*(role, title, link: string, hint = reviewHint): string =
   ## The "🔎 For review" message: the role, the chat, the link, then `hint`
-  ## ("": none, as once you've decided with the buttons).
-  "🔎 For review: " & isolated(role) & "\n" & title & (if link != "": "\n" & link else: "") &
+  ## ("": none, as once you've decided with the buttons). The chat's title
+  ## is outside text: `titleLine`.
+  "🔎 For review: " & isolated(role) & "\n" & titleLine(title) & (if link != "": "\n" & link else: "") &
     (if hint != "": "\n" & hint else: "")
 
 proc tellSummary(l: Listener) =

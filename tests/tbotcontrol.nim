@@ -7,6 +7,8 @@ import db_connector/db_sqlite
 
 const owner = 42'i64
 
+editGapMs = 0   # no pacing between edits here; "failed edits are spaced too" tests it
+
 type FakeApi = ref object
   calls: seq[(string, Table[string, string])]   # method, parameters
   updates: seq[JsonNode]                         # every update, by update_id
@@ -58,6 +60,7 @@ type Rig = object
   cfg: Config
   st: State
   clock: ref int64
+  mono: ref int64            # the controller's monotonic clock, ms: moved only by the tests
   labelsFile: string
   lines: ref seq[string]
   dir: string
@@ -86,6 +89,10 @@ proc rig(dryRun = false, undoSeconds = 30, ownerKnown = true): Rig =
   result.clock = clock
   result.c.now = proc (): int64 {.closure, gcsafe.} =
     {.cast(gcsafe).}: getTime().toUnix + clock[]
+  let mono = new int64
+  result.mono = mono
+  result.c.mono = proc (): int64 {.closure, gcsafe.} =
+    {.cast(gcsafe).}: mono[]
   result.labelsFile = result.dir / "labels.jsonl"
   result.c.labelsFile = result.labelsFile
   result.c.version = "v9.9.9-test"
@@ -324,7 +331,7 @@ suite "bot control: review buttons (#160)":
     let other = r.review(2)
     discard r.c.buttonToken(id)
     r.pressData("s:" & $other & ":" & r.c.buttonToken(id))     # this token, another row
-    check r.status(other) == "pending" and r.lastAnswer == "This button no longer works"
+    check r.status(other) == "pending" and r.lastAnswer == noLongerWorks
     r.pressData("s:" & $id & ":000000000000")
     r.pressData("s:" & $id)
     r.pressData("x:" & $id & ":" & r.c.buttonToken(id))
@@ -334,7 +341,7 @@ suite "bot control: review buttons (#160)":
     check r.f.named("editMessageText").len == 0
     check r.st.getMeta(buttonKeyPrefix & "999") == ""
     r.pressData("s:999:abcdefabcdef")                           # no token was ever made for it
-    check r.lastAnswer == "This button no longer works"
+    check r.lastAnswer == noLongerWorks
 
   test "button data is small: each fits Telegram's 64 bytes":
     let r = rig()
@@ -814,15 +821,19 @@ suite "bot control: followed messages and odd updates (#166 adversarial review)"
     let c2 = newController("123:SECRET", r.st, r.cfg, false, f429, f429,
                            proc (line: string) {.closure, gcsafe.} = discard)
     c2.now = r.c.now
+    c2.mono = r.c.mono
     c2.loadOpen()
     waitFor c2.tick()                                       # 429: wait 3 s
     fails = false
     let edits = r.f.named("editMessageText").len
-    r.clock[] += 1
+    r.mono[] += 1000
     waitFor c2.tick()
     check r.f.named("editMessageText").len == edits        # still waiting
     check c2.openUndos == 1
-    r.clock[] += 3
+    r.clock[] += 3600                                       # the wall clock doesn't count
+    waitFor c2.tick()
+    check r.f.named("editMessageText").len == edits
+    r.mono[] += 2000
     waitFor c2.tick()
     check r.f.named("editMessageText").len == edits + 1
     check "being sent to your channel now" in r.lastEdit["text"]
@@ -932,9 +943,11 @@ suite "bot control: edits that fail (#166 blind review of 30865fd)":
       r.press("s", id)
       check r.st.claimReview(id, r.at + 31)
     r.f.editFails = refused(502, "Bad Gateway")
+    editGapMs = 50
+    defer: editGapMs = 0
     let t0 = epochTime()
     waitFor r.c.tick()
-    check epochTime() - t0 >= 0.18                 # 4 edits, 50 ms apart
+    check epochTime() - t0 >= 0.14                 # 4 edits in one chat, 50 ms apart
     check r.c.openUndos == 4
 
   test "a row that can't be read in tick keeps its follow for the next tick":
@@ -959,15 +972,15 @@ suite "bot control: edits that fail (#166 blind review of 30865fd)":
     r.f.editFails = Fetched(ok: false, status: 429, error: "HTTP 429",
       body: """{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":3}}""")
     r.f.onEdit = proc () {.closure, gcsafe.} =
-      {.cast(gcsafe).}: r.clock[] += 10            # the answer takes 10 s to come
+      {.cast(gcsafe).}: r.mono[] += 10_000         # the answer takes 10 s to come
     waitFor r.c.tick()                              # answered at +10: wait until +13
     r.f.onEdit = nil
     r.f.editFails = Fetched()
     let edits = r.f.named("editMessageText").len
-    r.clock[] += 1                                  # +11: still waiting
+    r.mono[] += 1000                                # +11: still waiting
     waitFor r.c.tick()
     check r.f.named("editMessageText").len == edits
-    r.clock[] += 2                                  # +13
+    r.mono[] += 2000                                # +13
     waitFor r.c.tick()
     check r.f.named("editMessageText").len == edits + 1
 
@@ -1091,3 +1104,338 @@ suite "corpus labels as the screen writes them (#160)":
     check labelsPath() == "/tmp/x.jsonl"
     delEnv("TELENOTIFY_LABELS")
     check labelsPath() == getHomeDir() / ".local/share/tele-notify-corpus/review-labels.jsonl"
+
+# ---------------------------------------------------------------- review rv166c
+# Adversarial round 2 (#166). A controller on the rig's state and clock, with
+# its own fake fetcher, so edits can be made to fail.
+
+proc ctl(r: Rig, f: Fetcher, lines: ref seq[string] = nil): Controller =
+  let log = proc (line: string) {.closure, gcsafe.} =
+    {.cast(gcsafe).}:
+      if lines != nil: lines[].add line
+  result = newController("123:SECRET", r.st, r.cfg, false, f, f, log)
+  result.now = r.c.now
+  result.mono = r.c.mono       # the rig's monotonic clock (moved by the tests that need time to pass)
+  result.labelsFile = r.labelsFile
+
+proc pressOn(c: Controller, action: string, id: int64) =
+  inc updateId
+  waitFor c.handleUpdate(%*{"update_id": updateId, "callback_query": {
+    "id": "q" & $updateId, "from": {"id": owner}, "data": action & ":" & $id & ":" & c.buttonToken(id),
+    "message": {"message_id": 100, "chat": {"id": owner}}}})
+
+proc editsFailing(r: Rig, fails: ref bool, answer: Fetched): Fetcher =
+  ## editMessageText answers `answer` while `fails[]` (the call is still recorded).
+  let inner = r.f.fetcher
+  result = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
+    {.cast(gcsafe).}:
+      if "editMessageText" in url and fails[]:
+        discard await inner(url)
+        return answer
+      return await inner(url)
+
+let notFound = Fetched(ok: false, status: 400, error: "HTTP 400",
+                       body: """{"ok":false,"description":"Bad Request: message to edit not found"}""")
+let serverDown = Fetched(ok: false, status: 502, error: "HTTP 502", body: "")
+
+suite "review rv166c: followed messages, second adversarial round":
+  test "an edit that can never work (the message was deleted) isn't tried every second for ever":
+    let r = rig()
+    let a = r.review(1)
+    r.press("d", a)
+    check r.st.undoReview(a, "discarded")              # the screen undoes it: the message must change
+    let fails = new bool
+    fails[] = true
+    let lines = new seq[string]
+    let c2 = r.ctl(r.editsFailing(fails, notFound), lines)
+    c2.loadOpen()
+    waitFor c2.tick()                                  # fails: message deleted
+    r.clock[] += 2 * 3600                              # well past the hour
+    let before = r.f.named("editMessageText").len
+    for i in 1 .. 5:
+      r.clock[] += 1
+      waitFor c2.tick()
+    check r.f.named("editMessageText").len - before < 5   # not one call (and one log line) per tick
+    check c2.openUndos == 0
+    check r.st.getMeta(openKeyPrefix & $a) == ""       # T0 line 13: message ids kept for an hour
+    check lines[].len < 5
+
+  test "a press whose own edit failed is shown once Telegram answers again":
+    let r = rig()
+    let a = r.review(1)
+    let fails = new bool
+    fails[] = true
+    let c2 = r.ctl(r.editsFailing(fails, serverDown))
+    c2.pressOn("d", a)                                 # decided, but the message still shows Send/Match/Discard
+    check r.status(a) == "discarded"
+    fails[] = false
+    let before = r.f.named("editMessageText").len
+    r.clock[] += 2
+    waitFor c2.tick()
+    waitFor c2.tick()
+    check r.f.named("editMessageText").len > before
+    check "Discarded." in r.lastEdit["text"]
+
+  test "an Undo whose own edit failed is shown once Telegram answers again":
+    let r = rig()
+    let a = r.review(1)
+    let fails = new bool
+    let c2 = r.ctl(r.editsFailing(fails, serverDown))
+    c2.pressOn("d", a)
+    fails[] = true
+    c2.pressOn("ud", a)                                # back in the queue; message still says "Discarded."
+    check r.status(a) == "pending"
+    fails[] = false
+    let before = r.f.named("editMessageText").len
+    r.clock[] += 2
+    waitFor c2.tick()
+    check r.f.named("editMessageText").len > before
+    check r.lastEdit["text"].endsWith(buttonsHint)
+
+  test "a send that failed says so on the message, not just the buttons again":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    waitFor r.c.tick()
+    r.st.reopenReview(a, "forward failed")
+    waitFor r.c.tick()
+    let rv = r.st.reviewById(a).review
+    let fresh = reviewNotice(rv.role, rv.chatTitle, rv.link, buttonsHint)
+    check r.lastEdit["text"] != fresh                  # the owner can't tell it failed
+
+  test "a send cut off by a stop warns before Send is offered again (it may be in the channel)":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    waitFor r.c.tick()                                 # "being sent"
+    check r.st.reopenInterruptedSends() == 1           # the next start, as commands.nim does
+    let again = r.ctl(r.f.fetcher)
+    again.loadOpen()
+    waitFor again.tick()
+    check "Send" in r.lastEdit["reply_markup"]
+    check "check the channel" in r.lastEdit["text"]    # interruptedSend's warning
+
+  test "an approval that waits over an hour (a long catch-up) still shows Sent once sent":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)                                    # the bot is still starting
+    r.clock[] += 2 * 3600
+    waitFor r.c.tick()
+    check r.st.claimReview(a, r.at)
+    check r.st.decideReview(a, "sent", fromStatus = "sending")
+    waitFor r.c.tick()
+    check "Sent to your channel." in r.lastEdit["text"]
+    check not r.lastEdit.hasKey("reply_markup")        # no Undo left on a sent post
+
+  test "a wall clock stepping back after a 429 doesn't hold the edits for the step's length":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    let fails = new bool
+    fails[] = true
+    let c2 = r.ctl(r.editsFailing(fails, Fetched(ok: false, status: 429, error: "HTTP 429",
+      body: """{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":3}}""")))
+    c2.loadOpen()
+    waitFor c2.tick()                                  # 429: wait 3 s
+    fails[] = false
+    r.clock[] -= 3600                                  # NTP steps the clock back an hour
+    let before = r.f.named("editMessageText").len
+    r.clock[] += 10                                    # 10 s later, by any real clock
+    r.mono[] += 10_000                                 # (the monotonic one too)
+    waitFor c2.tick()
+    check r.f.named("editMessageText").len > before
+
+  test "Telegram's retry_after counts from the 429, not from the start of a slow tick":
+    let r = rig()
+    let a = r.review(1)
+    let b = r.review(2)
+    r.press("s", a)
+    r.press("s", b)
+    check r.st.claimReview(a, r.at + 31) and r.st.claimReview(b, r.at + 31)
+    let inner = r.f.fetcher
+    var n429 = 0
+    var k = 0
+    let slow: Fetcher = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        if "editMessageText" in url:
+          r.clock[] += 4                               # each edit takes 4 s (a slow network)
+          r.mono[] += 4000
+          discard await inner(url)
+          inc k
+          if k == 2:
+            inc n429
+            return Fetched(ok: false, status: 429, error: "HTTP 429",
+              body: """{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":3}}""")
+          return Fetched(ok: true, status: 200, body: """{"ok":true,"result":true}""")
+        return await inner(url)
+    let c2 = r.ctl(slow)
+    c2.loadOpen()
+    let t0 = r.at
+    waitFor c2.tick()                                  # first edit ok (t0+4), second 429 at t0+8: wait to t0+11
+    check n429 == 1
+    r.clock[] = r.clock[] + (t0 + 9 - r.at)            # t0+9: still inside Telegram's wait
+    r.mono[] += 1000
+    let before = r.f.named("editMessageText").len
+    waitFor c2.tick()
+    check r.f.named("editMessageText").len == before
+
+suite "review rv166c: what should hold":
+  test "a post stuck in sending is followed without an edit each tick":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    waitFor r.c.tick()
+    let before = r.f.named("editMessageText").len
+    # changed from 50 hourly ticks and "still followed": no follow lives over
+    # 24 hours (T0 line 13, owner 2026-11-30, "Up to a day")
+    for i in 1 .. 23:
+      r.clock[] += 3600
+      waitFor r.c.tick()
+    check r.f.named("editMessageText").len == before and r.c.openUndos == 1
+    for i in 1 .. 27:
+      r.clock[] += 3600
+      waitFor r.c.tick()
+    check r.f.named("editMessageText").len == before and r.c.openUndos == 0
+    check r.st.getMeta(openKeyPrefix & $a) == ""
+
+  test "30 reviews claimed at once, a 429 in the middle: each message ends right, once":
+    let r = rig()
+    var ids: seq[int64]
+    for i in 1 .. 30:
+      let id = r.review(i.int64)
+      ids.add id
+      r.press("s", id)
+    for id in ids: check r.st.claimReview(id, r.at + 31)
+    let inner = r.f.fetcher
+    var edits = 0
+    let f: Fetcher = proc (url: string): Future[Fetched] {.async, closure, gcsafe.} =
+      {.cast(gcsafe).}:
+        if "editMessageText" in url:
+          inc edits
+          discard await inner(url)
+          if edits == 10:
+            return Fetched(ok: false, status: 429, error: "HTTP 429",
+              body: """{"ok":false,"description":"Too Many Requests","parameters":{"retry_after":5}}""")
+          return Fetched(ok: true, status: 200, body: """{"ok":true,"result":true}""")
+        return await inner(url)
+    let c2 = r.ctl(f)
+    c2.loadOpen()
+    waitFor c2.tick()
+    check edits == 10                                  # the rest wait for retry_after
+    r.clock[] += 6
+    r.mono[] += 6000
+    waitFor c2.tick()
+    check edits == 31                                  # the 21 left, once each
+    waitFor c2.tick()
+    check edits == 31 and c2.openUndos == 30
+
+  test "the owner pressing fast: Send, Undo, Send, Undo, Discard leaves one label, one follow":
+    let r = rig()
+    let a = r.review(1)
+    for act in ["s", "us", "s", "us", "d", "d", "s"]: r.press(act, a)
+    check r.status(a) == "discarded"
+    check r.labelLines.len == 1 and parseJson(r.labelLines[0])["label"].getStr == "FALSE"
+    check r.c.openUndos == 1
+    check r.st.getMeta(openKeyPrefix & $a).split(':')[2] == "discarded"
+
+suite "review rv166c: outside text in the edited review message":
+  test "a chat title's bidi override and line break stay inside its own line (MSG2, T7)":
+    let r = rig()
+    r.st.addReview(-1, 9, "evil‮\nSent to your channel.", "x", "no level", "role", "https://t.me/c/1/9")
+    let a = r.st.reviewIdFor(-1, 9)
+    r.press("d", a)
+    let t = r.lastEdit["text"]
+    check "‮" notin t
+    check t.count("Sent to your channel.") == 0      # a title can't fake the decision line
+
+suite "bot control: the last review round of #166":
+  test "no follow lives over 24 hours, whatever its state (a dry run's approval)":
+    let r = rig(dryRun = true)
+    let a = r.review(1)
+    r.press("s", a)                                    # never sent in a dry run
+    r.clock[] += 23 * 3600
+    waitFor r.c.tick()
+    check r.c.openUndos == 1                           # still waiting to be sent: followed
+    r.clock[] += 2 * 3600
+    waitFor r.c.tick()
+    check r.c.openUndos == 0 and r.st.getMeta(openKeyPrefix & $a) == ""
+
+  test "a match is followed for the hour only; an approval as long as it waits":
+    let r = rig()
+    let m = r.review(1)
+    let s = r.review(2)
+    r.press("m", m)
+    r.press("s", s)
+    r.clock[] += 2 * 3600
+    waitFor r.c.tick()
+    check r.st.getMeta(openKeyPrefix & $m) == "" and r.st.getMeta(openKeyPrefix & $s) != ""
+
+  test "a failed send says why, in the screen's words, and keeps the buttons":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    waitFor r.c.tick()
+    r.st.reopenReview(a, "Have no write access to the chat (403 ‮evil)")
+    waitFor r.c.tick()
+    let t = r.lastEdit["text"]
+    check "Sending failed: this account may not post in the channel. It's back in the review queue." in t
+    check "Have no write access" notin t and "‮" notin t
+    check t.endsWith(buttonsHint) and ("s:" & $a & ":") in r.lastEdit["reply_markup"]
+
+  test "the reasons as the screen reads them: counted, held back, unknown, interrupted":
+    check backInQueueWords("no level; could not send (2 tries): FLOOD_WAIT 30") ==
+          "Sending failed: Telegram asked to slow down. It's back in the review queue."
+    check backInQueueWords("x; error: Too Many Requests: retry after 12") ==
+          "Sending failed: Telegram asked to wait 12 s before sending more. It's back in the review queue."
+    check backInQueueWords("x; not posted: it isn't from a public channel (it's a private chat)") ==
+          "Not sent: it isn't from a public channel, so it can't be republished; post it yourself or " &
+          "discard it. It's back in the review queue."
+    check backInQueueWords("x; could not send: something odd⁩\nhappened") ==
+          "Sending failed: ⁨something odd happened⁩. It's back in the review queue."
+    check "check the channel before sending it again" in
+          backInQueueWords("x; the bot stopped while sending it: check the channel before sending it again (2 tries)")
+    check backInQueueWords("no level; role found") == ""
+    check backInQueueWords("x; could not sendx: y") == ""
+
+  test "undone from the screen: the plain buttons, no failure words":
+    let r = rig()
+    let a = r.review(1)
+    r.press("s", a)
+    check r.st.claimReview(a, r.at + 31)
+    r.st.reopenReview(a, "CHAT_WRITE_FORBIDDEN")       # a failed send: its reason stays in reasons
+    r.press("s", a)                                    # approved again ...
+    check r.st.undoReview(a, "to_send")                # ... and the screen undoes it
+    waitFor r.c.tick()
+    check "Sending failed" notin r.lastEdit["text"] and r.lastEdit["text"].endsWith(buttonsHint)
+
+  test "edits in one chat are about a second apart; a second later there's no wait":
+    let r = rig()
+    let a = r.review(1)
+    let b = r.review(2)
+    r.press("s", a)
+    r.press("s", b)
+    check r.st.claimReview(a, r.at + 31) and r.st.claimReview(b, r.at + 31)
+    editGapMs = 300
+    defer: editGapMs = 0
+    var t0 = epochTime()
+    waitFor r.c.tick()                                 # both in your chat: one waits
+    check epochTime() - t0 >= 0.28
+    r.mono[] += 1000                                   # a second later: no wait
+    check r.st.decideReview(a, "sent", fromStatus = "sending")
+    t0 = epochTime()
+    waitFor r.c.tick()
+    check epochTime() - t0 < 0.25
+
+  test "a chat title is cut at its first line break, cleaned and isolated":
+    check titleLine("قناة الوظائف") == "⁨قناة الوظائف⁩"
+    check titleLine("evil‮\nSent to your channel.") == "⁨evil⁩"
+    check titleLine("a\rb") == "⁨a⁩"
+    check reviewNotice("r", "x\nSent to your channel.", "", hint = "") == "🔎 For review: \u2068r\u2069\n\u2068x\u2069"
+
+  test "\"this button no longer works\" says what to do next, within Telegram's 200 characters":
+    check "terminal screen" in noLongerWorks and noLongerWorks.len <= 200
